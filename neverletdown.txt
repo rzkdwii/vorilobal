@@ -21,7 +21,7 @@ end
 -- ID Pity dicari oleh GUI ID Scanner otomatis saat menu Styles terbuka.
 -- ================================================================
 local FIRST_STYLE_NAME  = "Yogan" -- STYLE 1: target pertama
-local SECOND_STYLE_NAME = "Sanju" -- STYLE 2: target jika mode dua style aktif
+local SECOND_STYLE_NAME = "Koruto" -- STYLE 2: target jika mode dua style aktif
 
 -- true  = dua style; MAKSIMAL 30 Lucky total: 15 untuk Style 1, 15 untuk Style 2.
 --         Jika saldo awal <30, jatah fase pertama dibagi sekitar separuh;
@@ -3063,7 +3063,7 @@ local ENV = getgenv()
 local FILE = "VL_Final_Stage_" .. tostring(Player.UserId) .. ".txt"
 local KEY = "VL_Final_Stage_" .. tostring(Player.UserId)
 local REGULAR_PLACE = game.PlaceId -- Server hop ke PlaceId game yang sedang dimainkan; bukan ID tetap
-local CODES = {"UPDATE_97", "YOGAN_RETURNS", "TURKEY_STAMPEDE"}
+local CODES = {"UPDATE_98", "KORUTO", "HIGH_NOON"}
 
 local function loadStage()
     local raw
