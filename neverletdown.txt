@@ -2124,7 +2124,7 @@ do
                         or base:find("rintaro", 1, true) ~= nil
                 end
 
-                -- Urutan prioritas fase kedua: Common > aman > Kisuki (DisplayName).
+                -- Urutan prioritas fase kedua: Common > aman > Sanju / Kisuki (DisplayName).
                 -- Style 1 dan Style 2 tetap dilindungi selama mencari Style 2.
                 local commonNames = {hinto=true, hakochi=true, sagumi=true,
                     tonkura=true, kishoti=true, yachikusai=true}
@@ -2133,19 +2133,18 @@ do
                         return nil, "slot belum siap"
                     end
                     local def = styleDef(id)
-                    local dn = def and lower(def.DisplayName) or ""
+                    local dn = def and __vlNormalizeStyleName(def.DisplayName) or ""
                     local base = lower(id)
-                    -- Target Yogan/Sanju dan Mamori mutlak dilindungi.
+                    -- Target Style 1, Style 2 dan Mamori mutlak dilindungi.
                     if base:find("mamori", 1, true) or dn == "mamori"
                         or __vlIsFirst(dn) or __vlIsSecond(dn)
-                        or __vlIsFirst(base) or __vlIsSecond(base)
-                        or base:find("rintaro", 1, true) then
+                        or __vlIsFirst(base) or __vlIsSecond(base) then
                         return nil, "target dilindungi"
                     end
-                    -- Kisuki dikenali dari DisplayName game, BUKAN ID internal.
-                    -- Dilakukan sebelum rarity Secret agar boleh menjadi fallback.
-                    if dn == "kisuki" then
-                        return 6, "fallback terakhir (DisplayName Kisuki)"
+                    -- Sanju dan Kisuki setara; identifikasi dari DisplayName, bukan ID internal.
+                    -- Pengecualian sesudah perlindungan target, sebelum rarity Secret.
+                    if dn == "sanju" or dn == "kisuki" then
+                        return 6, "fallback terakhir (DisplayName " .. def.DisplayName .. ")"
                     end
                     if commonNames[base] or commonNames[dn] then return 1, "Common" end
                     if knownProtected[base] or knownProtected[dn] then
@@ -6756,7 +6755,7 @@ if stage == "ROLL" then
 -- =====================================================================
 -- AUTO PILIH STYLE AMAN + REJOIN (TANPA PANEL DEBUG)
 -- Berdasarkan V4 yang telah diuji di Delta.
--- Prioritas: Common -> aman -> fallback setara Kisuki / Style 2.
+-- Prioritas: Common -> aman -> fallback setara Sanju / Kisuki / Style 2.
 -- Fallback aktif pada mode satu maupun dua style; rarity langka lain dilindungi.
 -- Jika seluruh slot terlindungi: berhenti dan kirim webhook.
 -- Jika slot berganti dan terverifikasi: rejoin place yang sama.
@@ -6941,14 +6940,14 @@ do
             -- Target Style 1 selalu dilindungi, termasuk jika namanya Kisuki.
             if isTargetDisplay(id) then return "TERLINDUNGI", "target " .. FIRST_STYLE_NAME end
 
-            -- Kisuki ditentukan dari DisplayName hasil Style:Get(id), bukan ID internal.
-            -- Kisuki dan target Style 2 SETARA sebagai fallback terakhir.
+            -- Sanju dan Kisuki ditentukan dari DisplayName, bukan ID internal.
+            -- Sanju, Kisuki dan target Style 2 SETARA sebagai fallback terakhir.
             -- Berlaku di mode satu maupun dua style.
             local def = getDef(id)
             local display = def and type(def.DisplayName) == "string"
                 and __vlNormalizeStyleName(def.DisplayName) or ""
-            if display == "kisuki" then
-                return "PENGECUALIAN", "fallback Kisuki (DisplayName)"
+            if display == "sanju" or display == "kisuki" then
+                return "PENGECUALIAN", "fallback " .. def.DisplayName .. " (DisplayName)"
             end
             if display ~= "" and __vlIsSecond(display) then
                 return "PENGECUALIAN", "fallback Style 2 " .. SECOND_STYLE_NAME .. " (DisplayName)"
@@ -7162,7 +7161,7 @@ do
                 elseif s.cls == "AMAN" and (not normalTarget or s.slot == active) then
                     normalTarget = s
                 elseif s.cls == "PENGECUALIAN" and (not fallbackTarget or s.slot == active) then
-                    -- Kisuki dan Style 2: prioritas sama, slot aktif menang jika setara.
+                    -- Sanju, Kisuki dan Style 2: prioritas sama, slot aktif menang jika setara.
                     fallbackTarget = s
                 end
             end
@@ -7171,7 +7170,7 @@ do
                 -- Jangan timpa fallback langka ketika ada slot yang belum pasti.
                 for _, entry in ipairs(all) do
                     if entry.cls == "TIDAK PASTI" then
-                        warn("[STYLE] Fallback Kisuki/Style 2 ditahan: slot "
+                        warn("[STYLE] Fallback Sanju/Kisuki/Style 2 ditahan: slot "
                             .. tostring(entry.slot) .. " belum dapat diklasifikasi")
                         return false
                     end
@@ -7182,7 +7181,7 @@ do
                     .. ". Jika ini Style 2, target tersebut mungkin perlu dicari ulang.")
             end
             if not target then
-                -- Hanya STOP jika semua slot terlindungi; Kisuki dan Style 2
+                -- Hanya STOP jika semua slot terlindungi; Sanju, Kisuki dan Style 2
                 -- dihitung sebagai fallback, termasuk pada mode solo.
                 -- Data yang belum siap tidak boleh memicu webhook final.
                 local function protectedSnapshot()
