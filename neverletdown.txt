@@ -1,5 +1,5 @@
 if not game:IsLoaded() then game.Loaded:Wait() end
--- v1.0.88-ABILITY-CHECKPOINT-FIX: kompatibilitas getter UI.Cell (dikonfirmasi oleh TEST V3).
+-- v1.0.91-ABILITY-PENDING-CHECKPOINT-FIX: kompatibilitas getter UI.Cell (dikonfirmasi oleh TEST V3).
 -- PATCH: Ability checkpoint mismatch + baseline validation (base v1.0.88, fallback Sanju/Kisuki dipertahankan).
 -- Fungsi Cell dibaca melalui cell(), bukan metode get.
 -- Signal object lama tetap didukung; nil/error tidak diubah menjadi saldo 0.
@@ -151,7 +151,7 @@ local function __vlResolveStylePityId(_unusedStyleMod, displayName, pityList)
     return nil, "Scanner: nama " .. displayName .. " belum muncul pada daftar Secret Pity"
 end
 
--- VERSION: v1.0.88-ABILITY-CHECKPOINT-FIX | migrasi checkpoint lama + perbaikan budget -1; batas Lucky dan webhook tetap
+-- VERSION: v1.0.91-ABILITY-PENDING-CHECKPOINT-FIX | migrasi checkpoint lama + perbaikan budget -1; batas Lucky dan webhook tetap
 -- v1.0.68: popup "Sudah Mendapatkan Target" hanya muncul bila Yogan + Sanju dimiliki; tidak lagi terkait webhook.
 -- v1.0.67: popup "Webhook terkirim" hanya muncul setelah webhook final berhasil; pemicu popup lama dihapus.
 -- FIX 1.0.49: self-recover startup/team/Return gate + visible leveling diagnostics.
@@ -340,16 +340,16 @@ do
                     b.TextSize = 12
                     b.TextWrapped = true
                     b.ZIndex = 50
-                    b.Text = "TWINS v1.0.88-ABILITY-CHECKPOINT-FIX: AutoExecute masuk; menunggu inisialisasi..."
+                    b.Text = "TWINS v1.0.91-ABILITY-PENDING-CHECKPOINT-FIX: AutoExecute masuk; menunggu inisialisasi..."
                     b.Parent = screen
                     Instance.new("UICorner", b).CornerRadius = UDim.new(0, 8)
                 end
-                print("[TWINS BOOT v1.0.88-ABILITY-CHECKPOINT-FIX] File mulai dijalankan; panel awal dibuat")
+                print("[TWINS BOOT v1.0.91-ABILITY-PENDING-CHECKPOINT-FIX] File mulai dijalankan; panel awal dibuat")
             end)
-            if not ok then warn("[TWINS BOOT v1.0.88-ABILITY-CHECKPOINT-FIX] " .. tostring(err)) end
+            if not ok then warn("[TWINS BOOT v1.0.91-ABILITY-PENDING-CHECKPOINT-FIX] " .. tostring(err)) end
         end)
     end)
-    if not okBoot then warn("[TWINS BOOT v1.0.88-ABILITY-CHECKPOINT-FIX] " .. tostring(errBoot)) end
+    if not okBoot then warn("[TWINS BOOT v1.0.91-ABILITY-PENDING-CHECKPOINT-FIX] " .. tostring(errBoot)) end
 end
 
 -- =====================================================================
@@ -422,17 +422,17 @@ do
                     end
                     twinsDebugButton = button
                     button.Visible = true
-                    button.Text = "TWINS v1.0.88-ABILITY-CHECKPOINT-FIX: " .. twinsLastStatus .. "\nTap untuk COPY debug"
+                    button.Text = "TWINS v1.0.91-ABILITY-PENDING-CHECKPOINT-FIX: " .. twinsLastStatus .. "\nTap untuk COPY debug"
                     return true
                 end
                 local function twinsStatus(message)
                     twinsLastStatus = tostring(message)
-                    local line = "[TWINS v1.0.88-ABILITY-CHECKPOINT-FIX] " .. twinsLastStatus
+                    local line = "[TWINS v1.0.91-ABILITY-PENDING-CHECKPOINT-FIX] " .. twinsLastStatus
                     twinsLogs[#twinsLogs + 1] = line
                     if #twinsLogs > 120 then table.remove(twinsLogs, 1) end
                     print(line)
                     if twinsDebugButton and twinsDebugButton.Parent then
-                        twinsDebugButton.Text = "TWINS v1.0.88-ABILITY-CHECKPOINT-FIX: " .. twinsLastStatus
+                        twinsDebugButton.Text = "TWINS v1.0.91-ABILITY-PENDING-CHECKPOINT-FIX: " .. twinsLastStatus
                             .. "\nTap untuk COPY debug"
                     end
                 end
@@ -448,7 +448,7 @@ do
                     if #twinsLogs > 350 then table.remove(twinsLogs, 1) end
                     twinsLastStatus = line
                     if twinsDebugButton and twinsDebugButton.Parent then
-                        twinsDebugButton.Text = "v1.0.88-ABILITY-CHECKPOINT-FIX: " .. line:sub(1, 170)
+                        twinsDebugButton.Text = "v1.0.91-ABILITY-PENDING-CHECKPOINT-FIX: " .. line:sub(1, 170)
                             .. "\nTap untuk COPY debug"
                     end
                 end
@@ -1355,14 +1355,64 @@ do
                         local current = abilitySave.read()
                         if not current or current.origin ~= data.origin or current.style ~= data.style
                             or current.rollback ~= data.rollback or current.prepared ~= data.prepared
+                            or current.rollbackSession ~= data.rollbackSession
                             or current.normal ~= data.normal or current.lucky ~= data.lucky then return false end
                         if data.rollback ~= false then
-                            -- Pending (atau status tidak diketahui): jangan mengganti/menghapus checkpoint.
-                            abilityWorkerFinished = true
-                            finalReport.ability = "ABILITY_CHECKPOINT_MISMATCH"
-                            abilityStatus("STOP: checkpoint Style berbeda saat rollback pending/tidak diketahui; checkpoint dipertahankan")
-                            pcall(showPopup, "Periksa debug inventori lama dan aktual.", "ABILITY_CHECKPOINT_MISMATCH")
-                            return false
+                            -- Hanya pemulihan checkpoint pending dari SESI LAMA.
+                            -- Jangan anggap rollback berhasil, jangan kirim rollback dari jalur ini.
+                            local oldSession = data.rollback == true
+                                and type(data.rollbackSession) == "string" and data.rollbackSession ~= ""
+                                and data.rollbackSession ~= abilitySave.session
+                                and data.origin ~= abilitySave.session
+                            local actualSlots = readSignal(teamA and teamA.Styles)
+                            local firstPresent, secondPresent = false, not SPIN_TWO_STYLES
+                            if type(actualSlots) == "table" then
+                                for key, id in pairs(actualSlots) do
+                                    if tonumber(key) and type(id) == "string" then
+                                        local name = styleName(id)
+                                        if __vlIsFirst(name) then firstPresent = true end
+                                        if __vlIsSecond(name) then secondPresent = true end
+                                    end
+                                end
+                            end
+                            local detail = "Normal=" .. tostring(normal) .. "/" .. tostring(data.normal)
+                                .. " | Lucky=" .. tostring(lucky) .. "/" .. tostring(data.lucky)
+                                .. " | sesi lama=" .. tostring(oldSession)
+                                .. " | target aktual=" .. tostring(firstPresent) .. "/" .. tostring(secondPresent)
+                            if not oldSession or not firstPresent or not secondPresent then
+                                abilityWorkerFinished = true
+                                finalReport.ability = "ABILITY_CHECKPOINT_MISMATCH"
+                                abilityStatus("STOP: checkpoint pending belum aman untuk diganti; " .. detail)
+                                pcall(showPopup, detail, "ABILITY_CHECKPOINT_MISMATCH")
+                                return false
+                            end
+                            if lucky < MIN_LUCKY_ABILITY_START then
+                                abilityWorkerFinished = true
+                                finalReport.ability = "ABILITY_LOW_LUCKY"
+                                finalReport.lucky = lucky
+                                abilityStatus("STOP TOTAL: Lucky aktual <=2; checkpoint pending disimpan; " .. detail)
+                                pcall(showPopup, detail, "ABILITY_LOW_LUCKY")
+                                return false
+                            end
+                            -- Arsipkan checkpoint sebelum membuat baseline normal baru.
+                            local archive = abilitySave.key .. "_pending_backup_" .. abilitySave.session .. ".txt"
+                            local archived = false
+                            if typeof(writefile) == "function" and typeof(readfile) == "function" then
+                                local ok, result = pcall(function()
+                                    local encoded = game:GetService("HttpService"):JSONEncode(data)
+                                    writefile(archive, encoded)
+                                    return readfile(archive) == encoded
+                                end)
+                                archived = ok and result == true
+                            end
+                            if not archived then
+                                abilityWorkerFinished = true
+                                finalReport.ability = "ABILITY_CHECKPOINT_MISMATCH"
+                                abilityStatus("STOP: gagal mengarsipkan checkpoint pending lama; checkpoint tidak diubah")
+                                pcall(showPopup, "Backup checkpoint gagal.", "ABILITY_CHECKPOINT_MISMATCH")
+                                return false
+                            end
+                            abilityStatus("Checkpoint pending sesi lama diarsipkan; baseline baru dari saldo aktual, bukan hasil rollback; " .. detail)
                         end
                         if lucky < MIN_LUCKY_ABILITY_START then
                             abilityWorkerFinished = true
@@ -1373,10 +1423,23 @@ do
                             pcall(showPopup, "Saldo Lucky Ability: " .. tostring(lucky), "ABILITY_LOW_LUCKY")
                             return false
                         end
+                        if hasSecretAbility() ~= false or abilitySave.signature() ~= sig then return false end
+                        local latestNormal, latestLucky = abilityBalances()
+                        if latestNormal ~= normal or latestLucky ~= lucky then return false end
                         local fresh = {origin=abilitySave.session, style=sig, normal=normal, lucky=lucky,
                             rollback=false, prepared=false, schema=189}
                         if not abilitySave.write(fresh) then
                             abilitySave.notice("Gagal menyimpan checkpoint pengganti; spin ditahan")
+                            return false
+                        end
+                        local saved = abilitySave.read()
+                        if not saved or saved.origin ~= fresh.origin or saved.style ~= sig
+                            or saved.rollback ~= false or saved.prepared ~= false
+                            or saved.normal ~= normal or saved.lucky ~= lucky then
+                            abilityWorkerFinished = true
+                            finalReport.ability = "ABILITY_CHECKPOINT_MISMATCH"
+                            abilityStatus("STOP: checkpoint pengganti gagal diverifikasi; spin ditahan")
+                            pcall(showPopup, "Checkpoint pengganti tidak terbaca sesuai data aktual.", "ABILITY_CHECKPOINT_MISMATCH")
                             return false
                         end
                         abilitySave.allowed = nil
@@ -3131,7 +3194,7 @@ do
             if okMain then break end
             startupFailures += 1
             if not okMain then
-                warn("[STYLE v1.0.88-ABILITY-CHECKPOINT-FIX] Percobaan "
+                warn("[STYLE v1.0.91-ABILITY-PENDING-CHECKPOINT-FIX] Percobaan "
                     .. tostring(startupFailures) .. "/12: " .. tostring(errMain))
                 pcall(function()
                     local plr = game:GetService("Players").LocalPlayer
@@ -3143,14 +3206,14 @@ do
                 if startupFailures < 12 then
                     task.wait(math.min(2 * startupFailures, 12))
                 else
-                    warn("[TWINS v1.0.88-ABILITY-CHECKPOINT-FIX] Inisialisasi gagal 12x; buka log atau jalankan manual")
+                    warn("[TWINS v1.0.91-ABILITY-PENDING-CHECKPOINT-FIX] Inisialisasi gagal 12x; buka log atau jalankan manual")
                     env[RUN_KEY] = nil
                 end
             end
             end
         end)
     else
-        warn("[TWINS v1.0.88-ABILITY-CHECKPOINT-FIX] Add-on sudah aktif di server yang sama; jalankan satu salinan saja.")
+        warn("[TWINS v1.0.91-ABILITY-PENDING-CHECKPOINT-FIX] Add-on sudah aktif di server yang sama; jalankan satu salinan saja.")
     end
 end
 
