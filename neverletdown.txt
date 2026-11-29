@@ -1,5 +1,6 @@
 if not game:IsLoaded() then game.Loaded:Wait() end
 -- v1.0.88-ABILITY-CHECKPOINT-FIX: kompatibilitas getter UI.Cell (dikonfirmasi oleh TEST V3).
+-- PATCH: Ability checkpoint mismatch + baseline validation (base v1.0.88, fallback Sanju/Kisuki dipertahankan).
 -- Fungsi Cell dibaca melalui cell(), bukan metode get.
 -- Signal object lama tetap didukung; nil/error tidak diubah menjadi saldo 0.
 local function __vlReadCell(cell)
@@ -867,6 +868,8 @@ do
                             if finalReport.ability == "ABILITY_LOW_LUCKY" then
                                 abilityResult = "STOP TOTAL: Lucky Ability awal "
                                     .. tostring(finalReport.lucky) .. " (<=2); tanpa spin"
+                            elseif finalReport.ability == "ABILITY_CHECKPOINT_MISMATCH" then
+                                abilityResult = "STOP: inventori Style berbeda; status rollback pending/tidak diketahui; checkpoint dipertahankan"
                             elseif finalReport.ability == "ABILITY_ROLLBACK_FAILED" then
                                 abilityResult = "STOP: rollback Ability tidak memulihkan saldo; "
                                     .. tostring(finalReport.abilityDetail or "periksa debug")
@@ -1040,6 +1043,9 @@ do
                     elseif kind == "ABILITY_LOW_LUCKY" then
                         title, body, warning = "STOP TOTAL - Lucky Ability <=2",
                             "Lucky Ability awal terlalu sedikit dan belum ada Secret. Tidak spin atau rollback.", true
+                    elseif kind == "ABILITY_CHECKPOINT_MISMATCH" then
+                        title, body, warning = "STOP - Checkpoint Style berbeda",
+                            "Rollback belum aman diverifikasi. Checkpoint dipertahankan; Ability dihentikan.", true
                     elseif kind == "ABILITY_ROLLBACK_FAILED" then
                         title, body, warning = "STOP - Rollback Ability gagal",
                             "Saldo tidak pulih. Spin ditahan untuk melindungi sisa saldo; checkpoint dipertahankan.", true
@@ -1278,8 +1284,13 @@ do
                     local _, lucky = abilityBalances()
                     if type(lucky) ~= "number" or lucky < 0 then return false end
                     local data = abilitySave.read()
-                    if data and data.style == abilitySave.signature()
-                        and data.lucky >= MIN_LUCKY_ABILITY_START then
+                    local sig = abilitySave.signature()
+                    -- Tangani mismatch sebelum STOP saldo rendah agar checkpoint pending tidak terhapus.
+                    if data and not sig then return false end
+                    if data and data.style ~= sig then return true end
+                    if data and data.style == sig
+                        and data.lucky >= MIN_LUCKY_ABILITY_START
+                        and (data.rollback or data.prepared == true or data.origin ~= abilitySave.session) then
                         abilitySave.allowed = true
                         return true
                     end
@@ -1314,15 +1325,72 @@ do
                     local sig = abilitySave.signature()
                     local normal, lucky = abilityBalances()
                     if not sig or type(normal) ~= "number" or type(lucky) ~= "number" then
+                        if type(abilitySave.mismatchKey) == "string" and abilitySave.mismatchKey:sub(1, 6) == "STYLE:" then
+                            abilitySave.mismatchKey = nil
+                        end
                         abilitySave.notice("Menunggu inventori Style dan saldo Ability sebelum checkpoint")
                         return false
                     end
                     local data = abilitySave.read()
-                    if data and data.origin ~= abilitySave.session then
-                        if data.style ~= sig then
-                            abilitySave.notice("Inventori Style berbeda dari checkpoint; spin/rollback Ability ditahan")
+                    -- FIX mismatch: verifikasi inventori dan saldo sebelum mengganti checkpoint.
+                    if data and data.style ~= sig then
+                        if abilitySave.inFlight then return false end
+                        local mismatchKey = "STYLE:" .. data.origin .. ":" .. data.style
+                            .. ":" .. sig .. ":" .. tostring(normal) .. ":" .. tostring(lucky)
+                            .. ":" .. tostring(data.rollback) .. ":" .. tostring(data.prepared)
+                            .. ":" .. tostring(data.normal) .. ":" .. tostring(data.lucky)
+                        local now = os.clock()
+                        if abilitySave.mismatchKey ~= mismatchKey then
+                            abilitySave.mismatchKey = mismatchKey
+                            abilitySave.mismatchSince = now
+                            abilityStatus("Checkpoint Style berbeda | lama=" .. data.style
+                                .. " | aktual=" .. sig .. " | rollback=" .. tostring(data.rollback))
+                        end
+                        if now - abilitySave.mismatchSince < 5 or normal < 0 or lucky < 0 then
                             return false
                         end
+                        if hasSecretAbility() ~= false or abilitySave.signature() ~= sig then return false end
+                        local checkNormal, checkLucky = abilityBalances()
+                        if checkNormal ~= normal or checkLucky ~= lucky then return false end
+                        local current = abilitySave.read()
+                        if not current or current.origin ~= data.origin or current.style ~= data.style
+                            or current.rollback ~= data.rollback or current.prepared ~= data.prepared
+                            or current.normal ~= data.normal or current.lucky ~= data.lucky then return false end
+                        if data.rollback ~= false then
+                            -- Pending (atau status tidak diketahui): jangan mengganti/menghapus checkpoint.
+                            abilityWorkerFinished = true
+                            finalReport.ability = "ABILITY_CHECKPOINT_MISMATCH"
+                            abilityStatus("STOP: checkpoint Style berbeda saat rollback pending/tidak diketahui; checkpoint dipertahankan")
+                            pcall(showPopup, "Periksa debug inventori lama dan aktual.", "ABILITY_CHECKPOINT_MISMATCH")
+                            return false
+                        end
+                        if lucky < MIN_LUCKY_ABILITY_START then
+                            abilityWorkerFinished = true
+                            finalReport.ability = "ABILITY_LOW_LUCKY"
+                            finalReport.lucky = lucky
+                            abilitySave.clear()
+                            abilityStatus("STOP TOTAL: Lucky Ability aktual " .. tostring(lucky) .. " (<=2); tanpa spin/rollback")
+                            pcall(showPopup, "Saldo Lucky Ability: " .. tostring(lucky), "ABILITY_LOW_LUCKY")
+                            return false
+                        end
+                        local fresh = {origin=abilitySave.session, style=sig, normal=normal, lucky=lucky,
+                            rollback=false, prepared=false, schema=189}
+                        if not abilitySave.write(fresh) then
+                            abilitySave.notice("Gagal menyimpan checkpoint pengganti; spin ditahan")
+                            return false
+                        end
+                        abilitySave.allowed = nil
+                        abilitySave.mismatchKey = nil
+                        abilityStatus("Checkpoint lama diperbarui dari inventori aktual; rejoin normal sebelum spin Ability")
+                        return false
+                    end
+                    if type(abilitySave.mismatchKey) == "string" and abilitySave.mismatchKey:sub(1, 6) == "STYLE:" then
+                        abilitySave.mismatchKey = nil
+                    end
+                    -- Jika initialGate hanya meneruskan mismatch yang kini sudah hilang,
+                    -- validasi gate normal pada iterasi berikutnya sebelum spin.
+                    if not abilitySave.allowed then return false end
+                    if data and data.origin ~= abilitySave.session then
                         if data.rollback then
                             -- Masih di sesi permintaan rollback: tunggu teleport atau retry
                             -- setelah gagal/cooldown, bukan dianggap sudah masuk ulang.
@@ -1343,19 +1411,21 @@ do
                                 end
                                 local detail = "Normal=" .. tostring(normal) .. "/" .. tostring(data.normal)
                                     .. " | Lucky=" .. tostring(lucky) .. "/" .. tostring(data.lucky)
-                                abilitySave.notice("Rollback belum memulihkan saldo Ability; " .. detail)
-                                if now - abilitySave.mismatchSince < 25 then return false end
+                                abilitySave.notice("Rollback belum memulihkan saldo Ability; " .. detail
+                                    .. " | schema=" .. tostring(data.schema)
+                                    .. " | stabil=" .. tostring(math.floor(now - abilitySave.mismatchSince)) .. "/12s")
+                                if now - abilitySave.mismatchSince < 12 then return false end
                                 if hasSecretAbility() ~= false or abilitySave.signature() ~= sig then return false end
                                 local checkNormal, checkLucky = abilityBalances()
                                 if checkNormal ~= normal or checkLucky ~= lucky or normal < 0 or lucky < 0 then
                                     return false
                                 end
-                                if data.schema ~= 188 and lucky >= MIN_LUCKY_ABILITY_START then
-                                    -- Migrasi checkpoint pending dari v1.0.86/87 saja.
+                                if data.schema ~= 189 and lucky >= MIN_LUCKY_ABILITY_START then
+                                    -- Migrasi checkpoint pending dari v1.0.86/87/88 sekali.
                                     -- Bukan mengklaim saldo telah pulih. Buat baseline baru
                                     -- dengan saldo yang benar-benar ada, lalu rejoin normal.
                                     local fresh = {origin=abilitySave.session, style=sig,
-                                        normal=normal, lucky=lucky, rollback=false, schema=188}
+                                        normal=normal, lucky=lucky, rollback=false, prepared=false, schema=189}
                                     if not abilitySave.write(fresh) then
                                         abilitySave.notice("Gagal memperbarui checkpoint lama; spin ditahan")
                                         return false
@@ -1366,7 +1436,7 @@ do
                                         .. "; gunakan saldo aktual sebagai baseline baru, rejoin sebelum spin")
                                     return false
                                 end
-                                if data.schema ~= 188 and lucky < MIN_LUCKY_ABILITY_START then
+                                if data.schema ~= 189 and lucky < MIN_LUCKY_ABILITY_START then
                                     -- Saldo awal siklus baru tidak cukup. Tidak spin atau
                                     -- mencoba rollback yang tidak terverifikasi.
                                     abilityWorkerFinished = true
@@ -1390,10 +1460,54 @@ do
                             abilitySave.mismatchKey = nil
                             data.rollback = false
                             data.rollbackSession = nil
-                            data.schema = 188
+                            data.schema = 189
+                            data.prepared = true
                             if not abilitySave.write(data) then return false end
                             abilityStatus("Rollback terkonfirmasi; saldo Ability pulih: Normal="
                                 .. tostring(normal) .. " | Lucky=" .. tostring(lucky))
+                        elseif data.prepared ~= true then
+                            -- Baseline disahkan SETELAH rejoin normal, bukan berdasarkan
+                            -- angka sebelum teleport yang mungkin belum tersimpan.
+                            local balanceKey = "SAVE:" .. tostring(normal) .. ":" .. tostring(lucky)
+                                .. ":" .. sig .. ":" .. data.origin
+                            local now = os.clock()
+                            if abilitySave.mismatchKey ~= balanceKey then
+                                abilitySave.mismatchKey = balanceKey
+                                abilitySave.mismatchSince = now
+                            end
+                            if now - abilitySave.mismatchSince < 5 then
+                                abilitySave.notice("Verifikasi saldo setelah rejoin; Normal=" .. tostring(normal)
+                                    .. " | Lucky=" .. tostring(lucky))
+                                return false
+                            end
+                            if hasSecretAbility() ~= false or abilitySave.signature() ~= sig then return false end
+                            local checkNormal, checkLucky = abilityBalances()
+                            if checkNormal ~= normal or checkLucky ~= lucky or normal < 0 or lucky < 0 then
+                                return false
+                            end
+                            if lucky < MIN_LUCKY_ABILITY_START then
+                                abilityWorkerFinished = true
+                                finalReport.ability = "ABILITY_LOW_LUCKY"
+                                finalReport.lucky = lucky
+                                abilitySave.clear()
+                                abilityStatus("STOP TOTAL: Lucky Ability setelah rejoin " .. tostring(lucky) .. " (<=2)")
+                                pcall(showPopup, "Saldo Lucky Ability: " .. tostring(lucky), "ABILITY_LOW_LUCKY")
+                                return false
+                            end
+                            local detail = "Normal=" .. tostring(normal) .. "/" .. tostring(data.normal)
+                                .. " | Lucky=" .. tostring(lucky) .. "/" .. tostring(data.lucky)
+                            data.normal = normal
+                            data.lucky = lucky
+                            data.schema = 189
+                            data.prepared = true
+                            if not abilitySave.write(data) then
+                                abilitySave.notice("Gagal menyimpan baseline terverifikasi; spin ditahan")
+                                return false
+                            end
+                            abilitySave.mismatchKey = nil
+                            abilitySave.allowed = true
+                            abilityStatus("Baseline Ability terverifikasi setelah rejoin: " .. detail
+                                .. "; gunakan saldo aktual untuk siklus ini")
                         end
                         return true
                     end
@@ -1408,7 +1522,7 @@ do
                     if hasSecretAbility() ~= false or abilitySave.signature() ~= sig then return false end
                     normal, lucky = abilityBalances()
                     if type(normal) ~= "number" or type(lucky) ~= "number" or normal + lucky <= 0 then return false end
-                    if not abilitySave.write({origin=abilitySave.session, style=sig, normal=normal, lucky=lucky, rollback=false, schema=188}) then
+                    if not abilitySave.write({origin=abilitySave.session, style=sig, normal=normal, lucky=lucky, rollback=false, prepared=false, schema=189}) then
                         abilitySave.notice("Tidak dapat menyimpan checkpoint Ability; spin ditahan")
                         return false
                     end
@@ -1434,7 +1548,7 @@ do
                             or normal > 0 or lucky > 0 then return end
                     end
                     local data = abilitySave.read()
-                    if not data or data.origin == abilitySave.session
+                    if not data or data.origin == abilitySave.session or data.prepared ~= true
                         or abilitySave.signature() ~= data.style then
                         abilitySave.notice("Checkpoint Style belum terverifikasi; rollback Ability ditahan")
                         return
@@ -1442,7 +1556,7 @@ do
                     if hasSecretAbility() ~= false then return end
                     data.rollback = true
                     data.rollbackSession = abilitySave.session
-                    data.schema = 188
+                    data.schema = 189
                     if not abilitySave.write(data) then
                         abilitySave.notice("Gagal menyimpan status rollback Ability; rollback ditahan")
                         return
