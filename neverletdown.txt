@@ -21,8 +21,8 @@ end
 -- Contoh: "The Twins", "Yogan", "Sanju", "Timeskip Okazu".
 -- ID Pity dicari oleh GUI ID Scanner otomatis saat menu Styles terbuka.
 -- ================================================================
-local FIRST_STYLE_NAME  = "Yogan" -- STYLE 1: target pertama
-local SECOND_STYLE_NAME = "Koruto" -- STYLE 2: target jika mode dua style aktif
+local FIRST_STYLE_NAME  = "Koruto" -- STYLE 1: target pertama
+local SECOND_STYLE_NAME = "Feiko" -- STYLE 2: target jika mode dua style aktif
 
 -- true  = dua style; MAKSIMAL 30 Lucky total: 15 untuk Style 1, 15 untuk Style 2.
 --         Jika saldo awal <30, jatah fase pertama dibagi sekitar separuh;
