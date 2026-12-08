@@ -2167,7 +2167,7 @@ local ENV = getgenv()
 local FILE = "VL_Final_Stage_" .. tostring(Player.UserId) .. ".txt"
 local KEY = "VL_Final_Stage_" .. tostring(Player.UserId)
 local REGULAR_PLACE = game.PlaceId -- Server hop ke PlaceId game yang sedang dimainkan; bukan ID tetap
-local CODES = {"UPDATE_98", "KORUTO", "HIGH_NOON"}
+local CODES = {"UPDATE_99", "SEASON_21", "LET_IT_SNOW"}
 
 local function loadStage()
     local raw
