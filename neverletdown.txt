@@ -28,7 +28,7 @@ local SECOND_STYLE_NAME = "Feiko" -- STYLE 2: target jika mode dua style aktif
 --         Jika saldo awal <30, jatah fase pertama dibagi sekitar separuh;
 --         fase kedua menggunakan sisa saldo dengan batas maksimal 15.
 -- false = satu style; MAKSIMAL 30 Lucky untuk Style 1, fase kedua tidak aktif.
-local SPIN_TWO_STYLES = true
+local SPIN_TWO_STYLES = false
 
 -- true  = Cari minimal 1 Ability Secret setelah fase Style selesai/STOP.
 --         Jika sudah memiliki Secret, langsung popup tanpa spin Ability.
