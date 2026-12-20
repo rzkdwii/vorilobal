@@ -3544,6 +3544,37 @@ local function __xynIsCurrentRun()
         and __env.__xynSuperRunVersion == __runVersion
 end
 local USERNAME_TEXT = [==[
+Nyunxeizy
+Sivxoryn
+Pryovyarz
+Xrouzrary
+Ryouxyzy
+Frazvyatz
+Zryerzirx
+Peyvkirz
+Rveitzs
+Poxrivy
+Nvavlorz
+Pruizkevk
+Cazouvn
+Znyavank
+Zyixvaixt
+Zyuerxavn
+Teizryv
+Draivyzy
+Nouxryrz
+Fratzeyrx
+Taeqvyvr
+Foaxyivy
+Yreitzilx
+Rvaeylzy
+Xaivynt
+Zixvoxt
+Saiqrozs
+Thurxyozv
+Xyaqraiyn
+Sveisizk
+Vaeylixt
 Bevyirnx
 Bovrezk
 Byovrernx
