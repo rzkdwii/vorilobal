@@ -31,7 +31,7 @@ local SECOND_STYLE_NAME = "Timeskip Kyamo" -- STYLE 2: target jika mode dua styl
 local SPIN_TWO_STYLES = true
 
 -- true  = Cari minimal 1 Ability Secret setelah fase Style selesai/STOP.
---         Jika sudah memiliki Secret, langsung popup tanpa spin Ability.
+--         Jika sudah memiliki Secret, lewati spin Ability. Popup menunggu semua fase selesai.
 --         Lucky Ability AWAL <=2: STOP total, tanpa spin atau rollback.
 --         Lucky AWAL >=3: spin normal lalu Lucky hingga Secret atau rollback jika habis.
 -- false = Lewati seluruh pencarian/pemeriksaan/popup Ability Secret.
@@ -152,7 +152,7 @@ local function __vlResolveStylePityId(_unusedStyleMod, displayName, pityList)
 end
 
 -- VERSION: v1.0.91-ABILITY-PENDING-CHECKPOINT-FIX | migrasi checkpoint lama + perbaikan budget -1; batas Lucky dan webhook tetap
--- v1.0.68: popup "Sudah Mendapatkan Target" hanya muncul bila Yogan + Sanju dimiliki; tidak lagi terkait webhook.
+-- Popup hasil Style dan Ability ditampilkan berurutan setelah seluruh fase berhenti.
 -- v1.0.67: popup "Webhook terkirim" hanya muncul setelah webhook final berhasil; pemicu popup lama dihapus.
 -- FIX 1.0.49: self-recover startup/team/Return gate + visible leveling diagnostics.
 -- ISI URL WEBHOOK DISCORD BARU DI BAWAH (jangan dibagikan ke orang lain).
@@ -1009,7 +1009,14 @@ do
                         pumpPopup()
                     end)
                 end
+                -- Simpan rincian saja. Hanya flushFinalPopups yang boleh membuka hasil.
+                local popupDetails = {}
                 showPopup = function(detail, kind)
+                    if kind and kind ~= "ABILITY_NO_SLOT" and type(detail) == "string" then
+                        popupDetails[kind] = detail
+                    end
+                end
+                local function renderFinalPopup(detail, kind)
                     kind = kind or "STYLES_COMPLETE"
                     -- Nonaktifkan hanya popup Ability; popup Style tidak terpengaruh.
                     if not SPIN_SECRET_ABILITY and kind:sub(1, 8) == "ABILITY_" then return end
@@ -1049,9 +1056,9 @@ do
                     elseif kind == "ABILITY_ROLLBACK_FAILED" then
                         title, body, warning = "STOP - Rollback Ability gagal",
                             "Saldo tidak pulih. Spin ditahan untuk melindungi sisa saldo; checkpoint dipertahankan.", true
-                    elseif kind == "ABILITY_NO_SLOT" then
-                        title, body, warning = "TUNGGU - Slot Ability penuh",
-                            "Tidak ada slot Ability yang aman untuk spin. Ability langka tetap dilindungi; pencarian ditahan.", true
+                    elseif kind == "LOW_LUCKY_STYLE2" then
+                        title, body, warning = "STOP - Lucky Style tidak cukup",
+                            FIRST_STYLE_NAME .. " tersimpan. Lucky awal fase kedua <=3, pencarian " .. SECOND_STYLE_NAME .. " dihentikan.", true
                     else
                         title, body = "Sudah Mendapatkan Target",
                             SPIN_TWO_STYLES and (FIRST_STYLE_NAME .. " + " .. SECOND_STYLE_NAME)
@@ -1800,8 +1807,7 @@ do
                     .. __vlConfigSuffix()] = runAbilitySecret
                 if SPIN_SECRET_ABILITY then
                 task.spawn(function()
-                    -- Secret yang sudah ada wajib langsung dilaporkan, bahkan
-                    -- apabila pencarian Style masih berjalan.
+                    -- Catat Secret sejak awal, tampilkan hasil setelah Style selesai.
                     while playerA.Parent and not abilityWorkerFinished do
                         local owned = hasSecretAbility()
                         if owned == true then
@@ -2778,7 +2784,7 @@ do
                     finishToZero()
                     notifyFinal(true)
                     twinsFinished = true
-                    -- Target dua style lengkap: popup lalu lanjut cek Ability.
+                    -- Hasil ditahan hingga Ability selesai.
                     pcall(showPopup)
                     runAbilitySecret()
                 end
@@ -3085,7 +3091,9 @@ do
                 end
                 local function runTwinsWithRecovery()
                     task.spawn(function()
+                        finalReport.styleWorkerActive = true
                         local ok, err = pcall(runTwinsSpin)
+                        finalReport.styleWorkerActive = false
                         if not ok then
                             twinsStatus("ERROR worker: " .. tostring(err))
                             warn("[TWINS] Worker error: " .. tostring(err))
@@ -3099,26 +3107,48 @@ do
                 end
 
                 if game.PlaceId == 86789627188240 then return end
-                -- v1.0.68: popup muncul sekali per sesi saat akun memiliki
-                -- Yogan + Sanju (juga setelah rejoin). Tidak terkait webhook.
-                task.spawn(function()
-                    -- Mode satu style tidak memeriksa target fase kedua.
-                    if not SPIN_TWO_STYLES then return end
-                    while playerA.Parent do
-                        local okTwins, twinsOwned = pcall(hasSanju)
-                        if okTwins and twinsOwned == true and hasFirstTarget() == true then
-                            pcall(showPopup)
-                            -- Worker Style yang mencapai terminal memulai Ability;
-                            -- monitor ini tidak memicu rejoin saat Style masih aktif.
-                            return
-                        end
-                        task.wait(1)
+                -- Popup akhir tidak bergantung pada status HTTP/webhook.
+                local function flushFinalPopups()
+                    if finalReport.popupsQueued or not playerA.Parent then return end
+                    local reason = finalReport.styleReason
+                    if not reason or finalReport.styleWorkerActive or twinsRollbackInFlight
+                        or saveRejoinInProgress or abilitySave.inFlight or abilityWorkerStarted then return end
+                    if SPIN_SECRET_ABILITY and (not abilityWorkerFinished or not finalReport.ability) then return end
+
+                    local styleKind
+                    if reason == "NO_SLOT_FIRST_THE_TWINS" then
+                        if twinsLaunched or env[noSlotFirstOkazuKey] ~= true or hasFirstTarget() ~= false then return end
+                        styleKind = "NO_SLOT_STYLE1"
+                    elseif not twinsFinished then
+                        return
+                    elseif reason == "NO_SLOT_SANJU" then
+                        styleKind = "NO_SLOT_STYLE2"
+                    elseif reason == "LOW_LUCKY_SANJU" then
+                        styleKind = "LOW_LUCKY_STYLE2"
+                    elseif reason == "SINGLE_STYLE_DONE" or reason == "FINAL" then
+                        styleKind = "STYLES_COMPLETE"
+                    else
+                        return
                     end
-                end)
+                    if not popupSeen[styleKind] then
+                        renderFinalPopup(popupDetails[styleKind], styleKind)
+                    end
+                    if not popupSeen[styleKind] then return end
+                    if SPIN_SECRET_ABILITY then
+                        local kind = finalReport.ability
+                        if not popupSeen[kind] then renderFinalPopup(popupDetails[kind], kind) end
+                        if not popupSeen[kind] then return end
+                    end
+                    finalReport.popupsQueued = true
+                end
                 local initialFirstTarget = nil
                 local secretAbilityMonitorStarted = false
                 local lastGateText, lastGateAt = nil, -100
                 while playerA.Parent do
+                    if not finalReport.popupsQueued then
+                        local ok, err = pcall(flushFinalPopups)
+                        if not ok then warn("[FINAL POPUP] " .. tostring(err)) end
+                    end
                     -- Retry final report after both terminal states, even if HTTP/inventory was delayed.
                     notifyFinal()
                     if env[noSlotFirstOkazuKey] == true and hasFirstTarget() == false then
@@ -8077,447 +8107,180 @@ local playerGui = player:FindFirstChild("PlayerGui")
 -- Ini mencegah worker Team/Serve berjalan bersamaan dengan Coach tutorial.
 -- =====================================================
 
-local function tutorialVisible(obj)
-    if not obj or not obj:IsA("GuiObject") or not obj.Visible then
-        return false
-    end
-
-    local node = obj.Parent
-    while node and node ~= playerGui do
-        if node:IsA("GuiObject") and not node.Visible then
-            return false
-        end
-        if node:IsA("ScreenGui") and not node.Enabled then
-            return false
-        end
-        node = node.Parent
-    end
-
-    return true
+-- Skip Tutorial V3. Gunakan siklus hidup skrip utama.
+local tutorialStillActive, runAutoSkipTutorialGate
+do
+local gui = playerGui
+local service = game:GetService("GuiService")
+local function child(p, name)
+    if p then return p:FindFirstChild(name) end
 end
 
-local function tutorialActivate(button)
-    if not button or not button:IsA("GuiButton") then return false end
-    local activated = false
-    if typeof(getconnections) == "function" then
-        for _, signalName in ipairs({"Activated", "MouseButton1Click"}) do
-            local okSignal, signal = pcall(function() return button[signalName] end)
-            if okSignal and signal then
-                local okConnections, connections = pcall(getconnections, signal)
-                if okConnections and type(connections) == "table" then
-                    for _, connection in ipairs(connections) do
-                        local okFire = pcall(function()
-                            if type(connection.Fire) == "function" then
-                                connection:Fire()
-                            elseif type(connection.Function) == "function" then
-                                connection.Function()
-                            else
-                                error("connection tidak mendukung Fire/Function")
-                            end
-                        end)
-                        if okFire then activated = true end
-                    end
-                end
-            end
-        end
+local function shown(o)
+    if not o or not o:IsA("GuiObject") then return false end
+    while o and o ~= gui do
+        if o:IsA("GuiObject") and not o.Visible then return false end
+        if o:IsA("ScreenGui") and not o.Enabled then return false end
+        o = o.Parent
     end
-    if not activated and typeof(firesignal) == "function" then
-        for _, signalName in ipairs({"Activated", "MouseButton1Click"}) do
-            local okSignal, signal = pcall(function() return button[signalName] end)
-            if okSignal and signal and pcall(firesignal, signal) then
-                activated = true
-            end
-        end
-    end
-    return activated
+    return o == gui
 end
 
--- Hanya dipakai oleh tutorial; tiap percobaan gagal mengulang klik tengah.
-local function clickTutorialCenter()
-    local camera = workspace.CurrentCamera
-    if not camera then return false end
-    local size = camera.ViewportSize
-    if size.X <= 0 or size.Y <= 0 then return false end
+local function reads(o, expected)
+    if not shown(o) or not (o:IsA("TextLabel") or o:IsA("TextButton")) then return false end
+    return o.ContentText:upper():gsub("%s+", " "):match("^%s*(.-)%s*$") == expected
+end
+
+local function choose()
+    if not gui or not gui.Parent then
+        gui = player:FindFirstChild("PlayerGui")
+        playerGui = gui
+    end
+    local ui = child(gui, "Interface")
+    local bg = child(child(child(ui, "Persistent"), "Prompt"), "Background")
+    local content = child(bg, "Content")
+    local keep, skip = child(content, "Option2"), child(content, "Option1")
+    if reads(child(keep, "Text"), "KEEP PLAYING") then
+        if reads(child(bg, "Title"), "SKIP TUTORIAL") and skip and skip:IsA("GuiButton")
+            and reads(child(skip, "Text"), "SKIP") then
+            return skip, "SKIP"
+        end
+        return nil, "KEEP PLAYING terlihat, menunggu SKIP dan judul"
+    end
+    local main = child(child(ui, "Game"), "TutorialSkipBtn")
+    if shown(main) and main:IsA("GuiButton") then return main, "SKIP TUTORIAL" end
+    return nil, "Menunggu TutorialSkipBtn"
+end
+
+local function current(btn)
+    return __xynIsCurrentRun() and choose() == btn
+end
+
+-- Satu event lokal per percobaan, lalu amati perubahan popup.
+local function event(btn, name)
+    if not current(btn) then return "target berubah" end
+    local signal = btn[name]
+    if type(firesignal) == "function" then
+        local ok = pcall(firesignal, signal)
+        if ok then return "event dikirim" end
+    end
+    if type(getconnections) ~= "function" then return "event lokal tidak tersedia" end
+    local count = 0
+    for _, c in ipairs(getconnections(signal)) do
+        if not current(btn) then break end
+        local ok = pcall(function()
+            if c.Enabled == false then return end
+            if type(c.Fire) == "function" then c:Fire()
+            elseif type(c.Function) == "function" then c.Function()
+            else return end
+            count = count + 1
+        end)
+    end
+    return "handler dipanggil: "..count
+end
+
+local function mouse(btn)
     local vim = game:GetService("VirtualInputManager")
-    return pcall(function()
-        local x, y = size.X / 2, size.Y / 2
-        vim:SendMouseButtonEvent(x, y, 0, true, game, 0)
-        task.wait(0.10)
-        vim:SendMouseButtonEvent(x, y, 0, false, game, 0)
-    end)
-end
-
--- Fallback klik fisik pada tombol jika event executor tidak tersedia.
-local function pressTutorialButton(button)
-    if not button or not button:IsA("GuiButton") or not tutorialVisible(button) then
-        return false
-    end
-    -- Klik fisik lebih dahulu agar handler input Roblox (termasuk MouseButton1Down)
-    -- menerima event; direct signal hanya fallback.
-    local pos, size = button.AbsolutePosition, button.AbsoluteSize
-    local clickOK = false
-    if size.X > 0 and size.Y > 0 then
-        local okVim, vim = pcall(function() return game:GetService("VirtualInputManager") end)
-        if okVim and vim then
-            clickOK = pcall(function()
-                local x, y = pos.X + size.X / 2, pos.Y + size.Y / 2
-                vim:SendMouseMoveEvent(x, y, game)
-                task.wait(0.06)
-                vim:SendMouseButtonEvent(x, y, 0, true, game, 0)
-                task.wait(0.12)
-                vim:SendMouseButtonEvent(x, y, 0, false, game, 0)
-            end)
+    local function center()
+        local camera = workspace.CurrentCamera
+        local size, pos = btn.AbsoluteSize, btn.AbsolutePosition
+        if not camera or size.X < 2 or size.Y < 2 then return end
+        local offset = service:GetGuiInset()
+        local root = child(child(gui, "Interface"), "Persistent")
+        if root and root.AbsolutePosition.Y < 0 then
+            offset = Vector2.new(offset.X, -root.AbsolutePosition.Y)
+        end
+        local x = math.floor(pos.X + size.X/2 + offset.X)
+        local y = math.floor(pos.Y + size.Y/2 + offset.Y)
+        if x>=0 and y>=0 and x<camera.ViewportSize.X and y<camera.ViewportSize.Y then
+            return x,y
         end
     end
-    if clickOK then return true end
-    return tutorialActivate(button)
+    local x,y = center()
+    if not x then return "posisi di luar layar" end
+    vim:SendMouseMoveEvent(x,y,game)
+    task.wait(0.08)
+    if not current(btn) then return "target berubah" end
+    x,y = center()
+    if not x then return "posisi berubah" end
+    vim:SendMouseButtonEvent(x,y,0,true,game,0)
+    task.wait(0.08)
+    vim:SendMouseButtonEvent(x,y,0,false,game,0)
+    return "input dikirim di "..x..", "..y
 end
 
-local function tutorialGameGui()
-    if not playerGui or not playerGui.Parent then
-        playerGui = player:FindFirstChild("PlayerGui")
-    end
+local methods = {
+    {"Mouse", mouse},
+    {"Activated", function(b) return event(b,"Activated") end},
+    {"MouseButton1Click", function(b) return event(b,"MouseButton1Click") end}
+}
 
-    local interface = playerGui and playerGui:FindFirstChild("Interface")
-    return interface and interface:FindFirstChild("Game") or nil
+local function tutorialMode()
+    return string.lower(tostring(RS:GetAttribute("Gamemode") or "")) == "tutorial"
+        or string.lower(tostring(RS:GetAttribute("GamemodeId") or "")) == "tutorial"
 end
 
-local function tutorialMainSkip()
-    local gameGui = tutorialGameGui()
-    if not gameGui then return nil end
-
-    -- Prioritaskan path asli. Pencarian rekursif hanya cadangan jika UI dipindahkan.
-    local mainButton = gameGui:FindFirstChild("TutorialSkipBtn", true)
-    local coachButton = gameGui:FindFirstChild("SkipTutorial", true)
-    if tutorialVisible(mainButton) and mainButton:IsA("GuiButton") then return mainButton end
-    if tutorialVisible(coachButton) and coachButton:IsA("GuiButton") then return coachButton end
-    return nil
+local waiting = "Menunggu TutorialSkipBtn"
+tutorialStillActive = function()
+    local target, state = choose()
+    return target ~= nil or state ~= waiting or tutorialMode()
 end
 
-local function tutorialPromptOptions()
-    if not playerGui or not playerGui.Parent then
-        playerGui = player:FindFirstChild("PlayerGui")
-    end
-
-    local interface = playerGui and playerGui:FindFirstChild("Interface")
-    local persistent = interface and interface:FindFirstChild("Persistent")
-    local prompt = persistent and persistent:FindFirstChild("Prompt")
-
-    -- Jika struktur Prompt berubah, temukan popup dari kalimat konfirmasi yang
-    -- terlihat, bukan mengasumsikan Option1/Option2 selalu tombol SKIP.
-    local function labelText(node)
-        if not (node:IsA("TextLabel") or node:IsA("TextButton")) then return nil end
-        return tostring(node.Text or ""):gsub("<[^>]+>", "")
-            :gsub("%s+", " "):lower()
-    end
-    local function isThisConfirm(root)
-        if not root or not tutorialVisible(root) then return false end
-        for _, desc in ipairs(root:GetDescendants()) do
-            local value = labelText(desc)
-            if value and value:find("head straight", 1, true)
-                and value:find("real match", 1, true) and tutorialVisible(desc) then
-                return true
-            end
-        end
-        return false
-    end
-
-    if not isThisConfirm(prompt) and playerGui then
-        for _, node in ipairs(playerGui:GetDescendants()) do
-            local value = labelText(node)
-            if value and value:find("head straight", 1, true)
-                and value:find("real match", 1, true) and tutorialVisible(node) then
-                local ancestor = node.Parent
-                while ancestor and ancestor ~= playerGui do
-                    if isThisConfirm(ancestor) then
-                        local hasSkip, hasKeep = false, false
-                        for _, item in ipairs(ancestor:GetDescendants()) do
-                            local label = labelText(item)
-                            if label and tutorialVisible(item) then
-                                local clean = label:match("^%s*(.-)%s*$")
-                                if clean == "skip" then hasSkip = true end
-                                if clean == "keep playing" then hasKeep = true end
-                            end
-                        end
-                        if hasSkip and hasKeep then
-                            prompt = ancestor
-                            break
-                        end
-                    end
-                    ancestor = ancestor.Parent
-                end
-                if prompt and isThisConfirm(prompt) then break end
-            end
-        end
-    end
-
-    -- Jangan keliru dengan Prompt generik ketika belum menampilkan
-    -- konfirmasi Skip Tutorial.
-    if prompt and not isThisConfirm(prompt) then
-        local skipText, keepText = false, false
-        for _, desc in ipairs(prompt:GetDescendants()) do
-            local label = labelText(desc)
-            if label and tutorialVisible(desc) then
-                local clean = label:match("^%s*(.-)%s*$")
-                if clean == "skip" then skipText = true end
-                if clean == "keep playing" then keepText = true end
-            end
-        end
-        if not (skipText and keepText) then prompt = nil end
-    end
-
-    local bgFrame = prompt and prompt:FindFirstChild("BGFrame")
-    local container = bgFrame and bgFrame:FindFirstChild("Container")
-    return container and container:FindFirstChild("Option1") or nil,
-        container and container:FindFirstChild("Option2") or nil,
-        prompt
-end
-
--- Konfirmasi tutorial adalah popup tersendiri: tombol SKIP di kiri,
--- bukan KEEP PLAYING. Kenali melalui teks yang benar-benar terlihat.
-local function tutorialSkipConfirmTarget(prompt, option1, option2)
-    if not prompt or not tutorialVisible(prompt) then return nil end
-
-    local function isSkipLabel(item)
-        if not (item:IsA("TextLabel") or item:IsA("TextButton")) then return false end
-        local value = tostring(item.Text or "")
-            :gsub("<[^>]+>", "")
-            :gsub("%s+", " ")
-            :match("^%s*(.-)%s*$"):lower()
-        return value == "skip"
-    end
-
-    -- Cari dari Option1/Option2 dahulu; posisi opsi tidak diasumsikan.
-    local regions = {}
-    if option1 then regions[#regions + 1] = option1 end
-    if option2 then regions[#regions + 1] = option2 end
-    regions[#regions + 1] = prompt
-    for _, region in ipairs(regions) do
-        if region then
-            local nodes = {region}
-            for _, node in ipairs(region:GetDescendants()) do
-                nodes[#nodes + 1] = node
-            end
-            for _, node in ipairs(nodes) do
-                if isSkipLabel(node) and tutorialVisible(node) then
-                    local ancestor = node
-                    while ancestor and ancestor ~= prompt do
-                        if ancestor:IsA("GuiButton") and tutorialVisible(ancestor) then
-                            return ancestor
-                        end
-                        ancestor = ancestor.Parent
-                    end
-                    -- Teks SKIP di dalam Frame (bukan GuiButton): klik koordinat teks.
-                    return node
-                end
-            end
-        end
-    end
-    return nil
-end
-
-local function pressTutorialConfirmTarget(target)
-    if not target or not tutorialVisible(target) then return false end
-    if target:IsA("GuiButton") then return pressTutorialButton(target) end
-    if not target:IsA("GuiObject") then return false end
-
-    local pos, size = target.AbsolutePosition, target.AbsoluteSize
-    if size.X <= 0 or size.Y <= 0 then return false end
-    local okVim, vim = pcall(function() return game:GetService("VirtualInputManager") end)
-    if not okVim or not vim then return false end
-    return pcall(function()
-        local x, y = pos.X + size.X / 2, pos.Y + size.Y / 2
-        vim:SendMouseMoveEvent(x, y, game)
-        task.wait(0.06)
-        vim:SendMouseButtonEvent(x, y, 0, true, game, 0)
-        task.wait(0.12)
-        vim:SendMouseButtonEvent(x, y, 0, false, game, 0)
-    end)
-end
-
-local function tutorialModeDetected()
-    local gamemode = string.lower(tostring(RS:GetAttribute("Gamemode") or ""))
-    local gamemodeId = string.lower(tostring(RS:GetAttribute("GamemodeId") or ""))
-
-    if gamemode == "tutorial" or gamemodeId == "tutorial" then
-        return true
-    end
-
-    local gameGui = tutorialGameGui()
-    if not gameGui then
-        return false
-    end
-
-    local tutorialFrame = gameGui:FindFirstChild("Tutorial")
-    local tutorialPrompt = gameGui:FindFirstChild("TutorialPrompt")
-
-    return tutorialVisible(tutorialFrame)
-        or tutorialVisible(tutorialPrompt)
-        or tutorialMainSkip() ~= nil
-end
-
-local function tutorialStillActive()
-    local gamemode = string.lower(tostring(RS:GetAttribute("Gamemode") or ""))
-    local gamemodeId = string.lower(tostring(RS:GetAttribute("GamemodeId") or ""))
-
-    return gamemode == "tutorial"
-        or gamemodeId == "tutorial"
-        or tutorialMainSkip() ~= nil
-end
-
-local function waitForStableTutorialSkip(timeoutSeconds)
-    local deadline = os.clock() + timeoutSeconds
-    local stableSince = nil
-    local lastButton = nil
-
-    while __xynIsCurrentRun() and os.clock() < deadline do
-        local button = tutorialMainSkip()
-
-        if button then
-            if button ~= lastButton then
-                lastButton = button
-                stableSince = os.clock()
-            elseif stableSince and os.clock() - stableSince >= 0.45 then
-                return button
-            end
-        else
-            lastButton = nil
-            stableSince = nil
-        end
-
-        task.wait(0.10)
-    end
-
-    return nil
-end
-
-local function waitForTutorialPrompt(timeoutSeconds)
-    local deadline = os.clock() + timeoutSeconds
-
-    while __xynIsCurrentRun() and os.clock() < deadline do
-        local option1, option2, prompt = tutorialPromptOptions()
-
-        if prompt and tutorialVisible(prompt) then
-            return option1, option2, prompt
-        end
-
-        task.wait(0.05)
-    end
-
-    return nil, nil, nil
-end
-
-local function waitForTutorialEnd(timeoutSeconds)
-    local deadline = os.clock() + timeoutSeconds
-    local clearedAt = nil
-
-    while __xynIsCurrentRun() and os.clock() < deadline do
-        if not tutorialStillActive() then
-            clearedAt = clearedAt or os.clock()
-            -- Jangan anggap sukses jika tombol/GUI hilang sesaat saat transisi.
-            if os.clock() - clearedAt >= 0.7 then
-                return true
-            end
-        else
-            clearedAt = nil
-        end
-        task.wait(0.12)
-    end
-
-    return false
-end
-
--- Jika popup "Head straight to a real match?" sudah tampil,
--- langsung tekan SKIP, jangan mengklik tutorial utama / KEEP PLAYING lagi.
-local function tutorialConfirmSkipIfShown()
-    local option1, option2, prompt = tutorialPromptOptions()
-    if not prompt or not tutorialVisible(prompt) then return false, false end
-    local target = tutorialSkipConfirmTarget(prompt, option1, option2)
-    if not target then
-        warn("[TUTORIAL CONFIRM] Popup terlihat, tetapi teks SKIP belum ditemukan; "
-            .. "Option1=" .. tostring(option1 ~= nil)
-            .. " | Option2=" .. tostring(option2 ~= nil))
-        return true, false
-    end
-
-    local sent = pressTutorialConfirmTarget(target)
-    warn("[TUTORIAL CONFIRM] SKIP target=" .. target:GetFullName()
-        .. " | inputSent=" .. tostring(sent))
-    if sent and waitForTutorialEnd(3) then
-        warn("[TUTORIAL CONFIRM] Tutorial selesai")
-        return true, true
-    end
-    -- Event input bisa terkirim tanpa benar-benar mengaktifkan handler.
-    -- Fallback hanya tombol SKIP yang telah diidentifikasi, bukan KEEP PLAYING.
-    if target:IsA("GuiButton") then
-        local fallback = tutorialActivate(target)
-        warn("[TUTORIAL CONFIRM] SKIP fallbackEvent=" .. tostring(fallback))
-        if fallback and waitForTutorialEnd(2) then
-            warn("[TUTORIAL CONFIRM] Tutorial selesai via fallback")
-            return true, true
-        end
-    end
-    return true, false
-end
-
-local function runAutoSkipTutorialGate()
+runAutoSkipTutorialGate = function()
     task.wait(0.5)
-    local showing, cleared = tutorialConfirmSkipIfShown()
-    if cleared then return true, true end
-    if not showing then clickTutorialCenter() end
-
-    local detectDeadline = os.clock() + 4
-    while __xynIsCurrentRun() and os.clock() < detectDeadline do
-        if tutorialModeDetected() then break end
-        task.wait(0.12)
-    end
-    if not __xynIsCurrentRun() then return true, false end
-    if not tutorialModeDetected() and not showing then return false, true end
-
-    local attempts = 0
+    local deadline = os.clock() + 4
+    local detected = false
+    local previous, attempt, finalSent, gone, lastWait
+    local function log(msg) warn("[SKIP V3] "..msg) end
     while __xynIsCurrentRun() do
-        if waitForTutorialEnd(1.0) then return true, true end
-        attempts += 1
-
-        -- Prioritas: konfirmasi SKIP bila popup sudah ada.
-        showing, cleared = tutorialConfirmSkipIfShown()
-        if cleared then return true, true end
-
-        if not showing then
-            clickTutorialCenter()
-            task.wait(0.6)
-            if waitForTutorialEnd(1.0) then return true, true end
-
-            local mainButton = waitForStableTutorialSkip(4)
-            if mainButton then
-                local clicked = pressTutorialButton(mainButton)
-                warn("[TUTORIAL CLICK] target=" .. mainButton:GetFullName()
-                    .. " | visible=" .. tostring(tutorialVisible(mainButton))
-                    .. " | attempt=" .. tostring(attempts)
-                    .. " | inputSent=" .. tostring(clicked))
-                local option1, option2, prompt = waitForTutorialPrompt(3)
-                warn("[TUTORIAL PROMPT] found=" .. tostring(prompt ~= nil)
-                    .. " | Option1=" .. tostring(option1 ~= nil)
-                    .. " | Option2=" .. tostring(option2 ~= nil))
-                if prompt and tutorialVisible(prompt) then
-                    showing, cleared = tutorialConfirmSkipIfShown()
-                    if cleared then return true, true end
+        local btn, state = choose()
+        if btn then
+            detected = true
+            gone, lastWait = nil, nil
+            if previous ~= btn then previous, attempt = btn, 0 end
+            task.wait(0.10)
+            if current(btn) then
+                local method = methods[attempt % #methods + 1]
+                attempt = attempt + 1
+                finalSent = state == "SKIP"
+                local ok, result = pcall(method[2], btn)
+                log(state.." #"..attempt.." "..method[1].." | "..(ok and "" or "error ")..tostring(result))
+                for i=1,8 do
+                    task.wait(0.10)
+                    if not current(btn) then break end
                 end
-            else
-                local gui = tutorialGameGui()
-                warn("[TUTORIAL CLICK] tombol skip belum ditemukan/visible | Game="
-                    .. tostring(gui ~= nil) .. " | attempt=" .. tostring(attempts))
+                if not __xynIsCurrentRun() then break end
+                local after, nextState = choose()
+                if after == btn then
+                    log("Belum berubah, coba metode berikutnya")
+                elseif not finalSent and after and nextState == "SKIP" then
+                    log("Popup terdeteksi, target berikutnya Option1")
+                elseif finalSent and not after then
+                    log("SKIP tidak terlihat, memeriksa ulang")
+                end
+            end
+        elseif state ~= waiting or tutorialMode() then
+            detected, gone = true, nil
+            if lastWait ~= state then log(state) lastWait = state end
+        else
+            local now = os.clock()
+            if not detected then
+                local gameGui = child(child(gui, "Interface"), "Game")
+                detected = shown(child(gameGui, "Tutorial")) or shown(child(gameGui, "TutorialPrompt"))
+                if not detected and now >= deadline then return false, true end
+            end
+            if detected then
+                gone = gone or now
+                if now - gone >= 1.5 and (finalSent or now >= deadline) then
+                    log("Tutorial sudah tidak aktif. Lanjut ke skrip utama.")
+                    return true, true
+                end
             end
         end
-
-        if waitForTutorialEnd(1.0) then return true, true end
-        if attempts % 3 == 0 then
-            warn("[STARTUP FIX] Tutorial belum selesai; ulang klik SKIP, percobaan " .. attempts)
-        end
-        task.wait(0.8)
+        task.wait(0.12)
     end
-
-    return true, false
+    return detected, false
+end
 end
 
 -- Worker terus mencoba di SERVER SAMA; tidak berhenti setelah jumlah percobaan tertentu.
@@ -11599,7 +11362,7 @@ local function stopSuccess()
     print("[AutoSpin] " .. FIRST_STYLE_NAME .. " SUDAH DIDAPATKAN")
     print("[AutoSpin] STOP TOTAL - TANPA ROLLBACK")
 
-    notify(FIRST_STYLE_NAME .. " didapat! AutoSpin berhenti.")
+    -- Hasil Style ditampilkan setelah semua fase berakhir.
 end
 
 -- CEK SEBELUM MENJALANKAN SCRIPT
