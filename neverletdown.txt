@@ -21,14 +21,14 @@ end
 -- Contoh: "The Twins", "Yogan", "Sanju", "Timeskip Okazu".
 -- ID Pity dicari oleh GUI ID Scanner otomatis saat menu Styles terbuka.
 -- ================================================================
-local FIRST_STYLE_NAME  = "Timeskip Hinto" -- STYLE 1: target pertama
+local FIRST_STYLE_NAME  = "Kazana" -- STYLE 1: target pertama
 local SECOND_STYLE_NAME = "Timeskip Kyamo" -- STYLE 2: target jika mode dua style aktif
 
 -- true  = dua style; MAKSIMAL 30 Lucky total: 15 untuk Style 1, 15 untuk Style 2.
 --         Jika saldo awal <30, jatah fase pertama dibagi sekitar separuh;
 --         fase kedua menggunakan sisa saldo dengan batas maksimal 15.
 -- false = satu style; MAKSIMAL 30 Lucky untuk Style 1, fase kedua tidak aktif.
-local SPIN_TWO_STYLES = true
+local SPIN_TWO_STYLES = false
 
 -- true  = Cari minimal 1 Ability Secret setelah fase Style selesai/STOP.
 --         Jika sudah memiliki Secret, lewati spin Ability. Popup menunggu semua fase selesai.
