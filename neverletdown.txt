@@ -24,6 +24,13 @@ end
 local FIRST_STYLE_NAME  = "Akari" -- STYLE 1: target pertama
 local SECOND_STYLE_NAME = "Jinko" -- STYLE 2: target jika mode dua style aktif
 
+-- Style tanpa Secret Pity untuk kedua fase dan semua akun.
+-- Tambahkan nama Style di dalam daftar ini.
+local AVOID_PITY = {
+    "Akari",
+    "Hakka",
+}
+
 -- true  = dua style; MAKSIMAL 30 Lucky total: 15 untuk Style 1, 15 untuk Style 2.
 --         Jika saldo awal <30, jatah fase pertama dibagi sekitar separuh;
 --         fase kedua menggunakan sisa saldo dengan batas maksimal 15.
@@ -46,6 +53,15 @@ local MAX_LUCKY_STYLE_2 = math.floor(MAX_LUCKY_TOTAL / 2)
 local function __vlNormalizeStyleName(name)
     if type(name) ~= "string" then return "" end
     return name:match("^%s*(.-)%s*$"):lower()
+end
+
+local function __vlSkipPity(styleName)
+    local target = __vlNormalizeStyleName(styleName)
+    if target == "" then return false end
+    for _, name in ipairs(AVOID_PITY) do
+        if target == __vlNormalizeStyleName(name) then return true end
+    end
+    return false
 end
 
 local function __vlIsFirst(name)
@@ -92,7 +108,7 @@ print("[STYLE CONFIG] Mode=" .. (SPIN_TWO_STYLES and "DUA STYLE" or "SATU STYLE"
         and (tostring(MAX_LUCKY_STYLE_1) .. "+" .. tostring(MAX_LUCKY_STYLE_2)
             .. " (total maksimal " .. tostring(MAX_LUCKY_TOTAL) .. ")")
         or ("maksimal " .. tostring(MAX_LUCKY_STYLE_1) .. " untuk satu style"))
-    .. " | Pity dari GUI ID Scanner"
+    .. " | Pity mengikuti AVOID_PITY dan GUI ID Scanner"
     .. (SPIN_SECRET_ABILITY
         and " | Ability Secret=AKTIF (minimal 1, cek inventori dulu)"
         or " | Ability Secret=NONAKTIF (tanpa cek/spin/popup Ability)"))
@@ -2609,6 +2625,10 @@ do
                     if not ok then warn("[TWINS] Rejoin Pity ditolak: " .. tostring(err)) end
                 end
                 local function readyAfterSanjuPityRejoin()
+                    if __vlSkipPity(SECOND_STYLE_NAME) then
+                        twinsStatus("[AvoidPity] Fase 2 tanpa Pity: " .. SECOND_STYLE_NAME)
+                        return true
+                    end
                     local pending = pityPending()
                     local chosen = preferredSanju()
                     if chosen == nil then
@@ -2701,7 +2721,7 @@ do
                         owned = hasSanju()
                         if owned ~= false then return false end
                     end
-                    if preferredSanju() ~= true then
+                    if not __vlSkipPity(SECOND_STYLE_NAME) and preferredSanju() ~= true then
                         twinsStatus("Pity belum sesuai target " .. SECOND_STYLE_NAME .. ": rollback ditunda")
                         return false
                     end
@@ -3032,7 +3052,7 @@ do
                                         twinsStatus("Slot belum aman (" .. slotFails .. "/10): " .. tostring(why))
                                         if slotFails >= 10 then return end
                                         task.wait(1)
-                                    elseif preferredSanju() ~= true then
+                                    elseif not __vlSkipPity(SECOND_STYLE_NAME) and preferredSanju() ~= true then
                                         twinsStatus("STOP: Pity bukan target " .. SECOND_STYLE_NAME)
                                         twinsStarted = false
                                         return
@@ -11410,7 +11430,7 @@ end)
 task.wait(1)
 
 -- STYLE PITY FASE 1 (ID ditemukan dari nama Yogan pada data game)
--- Tidak ada spin Yogan sebelum PreferredSecret benar dan pilihan tersimpan.
+-- Target di luar AvoidPity tetap memerlukan konfirmasi PreferredSecret.
 -- Setelah memilih Pity baru, lakukan rejoin, lalu cek ulang pada sesi berikutnya.
 local FIRST_PITY_ID = nil
 local function getFirstPityList()
@@ -11533,6 +11553,10 @@ local function selectFirstPity()
     return false
 end
 local function waitForFirstPity()
+    if __vlSkipPity(FIRST_STYLE_NAME) then
+        print("[AvoidPity] Fase 1 tanpa Pity: " .. FIRST_STYLE_NAME)
+        return true
+    end
     local selectedHere = false
     local lastRejoin = -100
     while running and Player.Parent do
