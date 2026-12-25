@@ -35,7 +35,7 @@ local AVOID_PITY = {
 --         Jika saldo awal <30, jatah fase pertama dibagi sekitar separuh;
 --         fase kedua menggunakan sisa saldo dengan batas maksimal 15.
 -- false = satu style; MAKSIMAL 30 Lucky untuk Style 1, fase kedua tidak aktif.
-local SPIN_TWO_STYLES = false
+local SPIN_TWO_STYLES = true
 
 -- true  = Cari minimal 1 Ability Secret setelah fase Style selesai/STOP.
 --         Jika sudah memiliki Secret, lewati spin Ability. Popup menunggu semua fase selesai.
@@ -372,7 +372,7 @@ end
 -- ADD-ON TARGET KEDUA v1.0.69: Yogan -> SANJU
 -- Perubahan v1.0.47:
 --  * IsLoaded di baris paling atas; RUN_KEY memakai JobId (tidak terkunci).
---  * Pemilihan slot: Common > aman > fallback Kisuki (DisplayName) atau Style 2; target Style 1 dilindungi.
+--  * Pemilihan slot: Common > aman > fallback Sanju atau Kisuki; target Style 1 dilindungi.
 --  * chooseSafeStyleSlot lebih tahan (SelectSlot tunggu 10 dtk, tidak stop
 --    hanya karena data belum sinkron).
 --  * Menu Styles dibuka sebelum mencari tombol Secret Pity Sanju.
@@ -10239,7 +10239,7 @@ if stage == "ROLL" then
 -- =====================================================================
 -- AUTO PILIH STYLE AMAN + REJOIN (TANPA PANEL DEBUG)
 -- Berdasarkan V4 yang telah diuji di Delta.
--- Prioritas: Common -> aman -> fallback setara Sanju / Kisuki / Style 2.
+-- Prioritas: Common -> aman -> fallback setara Sanju / Kisuki.
 -- Fallback aktif pada mode satu maupun dua style; rarity langka lain dilindungi.
 -- Jika seluruh slot terlindungi: berhenti dan kirim webhook.
 -- Jika slot berganti dan terverifikasi: rejoin place yang sama.
@@ -10262,7 +10262,7 @@ do
         -- Simpan lintas rejoin agar snapshot hasil spin tidak dianggap slot awal.
         local phase1Env = (typeof(getgenv) == "function" and getgenv()) or _G
         local phase1Uid = tostring(player.UserId)
-        local phase1SlotKey = "VL_TWINS_PHASE1_SELECTED_SLOT_v175_" .. phase1Uid .. __vlConfigSuffix()
+        local phase1SlotKey = "VL_TWINS_PHASE1_SELECTED_SLOT_v176_" .. phase1Uid .. __vlConfigSuffix()
         local phase1SlotFile = phase1SlotKey .. ".txt"
         local phase1JobKey = "__VL_TWINS_PHASE1_SLOT_JOB_v175_" .. phase1Uid .. __vlConfigSuffix()
         local phase1ActiveKey = "__VL_TWINS_PHASE1_SLOT_ACTIVE_v175_" .. phase1Uid .. __vlConfigSuffix()
@@ -10424,8 +10424,8 @@ do
             -- Target Style 1 selalu dilindungi, termasuk jika namanya Kisuki.
             if isTargetDisplay(id) then return "TERLINDUNGI", "target " .. FIRST_STYLE_NAME end
 
-            -- Sanju dan Kisuki ditentukan dari DisplayName, bukan ID internal.
-            -- Sanju, Kisuki dan target Style 2 SETARA sebagai fallback terakhir.
+            -- Hanya Sanju dan Kisuki menjadi fallback saat memilih slot awal.
+            -- Hasil sementara di slot spin yang sudah terkunci tetap bisa ditimpa.
             -- Berlaku di mode satu maupun dua style.
             local def = getDef(id)
             local display = def and type(def.DisplayName) == "string"
@@ -10434,7 +10434,7 @@ do
                 return "PENGECUALIAN", "fallback " .. def.DisplayName .. " (DisplayName)"
             end
             if display ~= "" and __vlIsSecond(display) then
-                return "PENGECUALIAN", "fallback Style 2 " .. SECOND_STYLE_NAME .. " (DisplayName)"
+                return "TERLINDUNGI", "Style 2 di slot awal: " .. SECOND_STYLE_NAME
             end
 
             -- Nama-nama Common bersumber dari daftar Common, bukan tebakan angka.
@@ -10645,7 +10645,7 @@ do
                 elseif s.cls == "AMAN" and (not normalTarget or s.slot == active) then
                     normalTarget = s
                 elseif s.cls == "PENGECUALIAN" and (not fallbackTarget or s.slot == active) then
-                    -- Sanju, Kisuki dan Style 2: prioritas sama, slot aktif menang jika setara.
+                    -- Sanju dan Kisuki: prioritas sama, slot aktif menang jika setara.
                     fallbackTarget = s
                 end
             end
@@ -10654,18 +10654,17 @@ do
                 -- Jangan timpa fallback langka ketika ada slot yang belum pasti.
                 for _, entry in ipairs(all) do
                     if entry.cls == "TIDAK PASTI" then
-                        warn("[STYLE] Fallback Sanju/Kisuki/Style 2 ditahan: slot "
+                        warn("[STYLE] Fallback Sanju/Kisuki ditahan: slot "
                             .. tostring(entry.slot) .. " belum dapat diklasifikasi")
                         return false
                     end
                 end
                 warn("[STYLE] FALLBACK SETARA: slot " .. tostring(target.slot)
                     .. " berisi " .. tostring(target.id) .. " (" .. tostring(target.reason)
-                    .. "); dipilih mencari " .. FIRST_STYLE_NAME
-                    .. ". Jika ini Style 2, target tersebut mungkin perlu dicari ulang.")
+                    .. "); dipilih mencari " .. FIRST_STYLE_NAME .. ".")
             end
             if not target then
-                -- Hanya STOP jika semua slot terlindungi; Sanju, Kisuki dan Style 2
+                -- Hanya STOP jika semua slot terlindungi; Sanju dan Kisuki
                 -- dihitung sebagai fallback, termasuk pada mode solo.
                 -- Data yang belum siap tidak boleh memicu webhook final.
                 local function protectedSnapshot()
@@ -11363,7 +11362,7 @@ local function stopSuccess()
     rememberFirstTarget()
     -- Hanya setelah Yogan berhasil: lock fase 1 tidak boleh terbawa
     -- ke siklus baru. Mekanisme pemilihan slot Sanju tetap tidak diubah.
-    local phaseKey = "VL_TWINS_PHASE1_SELECTED_SLOT_v175_" .. tostring(Player.UserId) .. __vlConfigSuffix()
+    local phaseKey = "VL_TWINS_PHASE1_SELECTED_SLOT_v176_" .. tostring(Player.UserId) .. __vlConfigSuffix()
     cacheEnv[phaseKey] = nil
     cacheEnv["__VL_TWINS_PHASE1_SLOT_JOB_v175_" .. tostring(Player.UserId) .. __vlConfigSuffix()] = nil
     cacheEnv["__VL_TWINS_PHASE1_SLOT_ACTIVE_v175_" .. tostring(Player.UserId) .. __vlConfigSuffix()] = nil
@@ -11789,7 +11788,7 @@ task.spawn(function()
         observeFirstTargetLucky(lucky)
 
         -- Validasi ID slot, BUKAN rarity style hasil spin.
-        local firstSlotUid = tostring(Player.UserId)
+        local firstSlotUid = tostring(Player.UserId) .. __vlConfigSuffix()
         if cacheEnv["__VL_TWINS_PHASE1_SLOT_JOB_v175_" .. firstSlotUid] == game.JobId then
             local expectedSlot = cacheEnv["__VL_TWINS_PHASE1_SLOT_ACTIVE_v175_" .. firstSlotUid]
             local currentSlot
