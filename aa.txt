@@ -1,5 +1,6 @@
 if not game:IsLoaded() then game.Loaded:Wait() end
--- v1.0.86-ANY-TEAM-BOOT-FIX: kompatibilitas getter UI.Cell (dikonfirmasi oleh TEST V3).
+-- v1.0.91-ABILITY-PENDING-CHECKPOINT-FIX: kompatibilitas getter UI.Cell (dikonfirmasi oleh TEST V3).
+-- PATCH: Ability checkpoint mismatch + baseline validation (base v1.0.88, fallback Sanju/Kisuki dipertahankan).
 -- Fungsi Cell dibaca melalui cell(), bukan metode get.
 -- Signal object lama tetap didukung; nil/error tidak diubah menjadi saldo 0.
 local function __vlReadCell(cell)
@@ -23,11 +24,27 @@ end
 local FIRST_STYLE_NAME  = "Akari" -- STYLE 1: target pertama
 local SECOND_STYLE_NAME = "Jinko" -- STYLE 2: target jika mode dua style aktif
 
+-- Style tanpa Secret Pity untuk kedua fase dan semua akun.
+-- Tambahkan nama Style di dalam daftar ini.
+local AVOID_PITY = {
+    "Akari",
+    "Hakka",
+}
+
 -- true  = dua style; MAKSIMAL 30 Lucky total: 15 untuk Style 1, 15 untuk Style 2.
 --         Jika saldo awal <30, jatah fase pertama dibagi sekitar separuh;
 --         fase kedua menggunakan sisa saldo dengan batas maksimal 15.
 -- false = satu style; MAKSIMAL 30 Lucky untuk Style 1, fase kedua tidak aktif.
 local SPIN_TWO_STYLES = true
+
+-- true  = Cari minimal 1 Ability Secret setelah fase Style selesai/STOP.
+--         Jika sudah memiliki Secret, lewati spin Ability. Popup menunggu semua fase selesai.
+--         Lucky Ability AWAL <=2: STOP total, tanpa spin atau rollback.
+--         Lucky AWAL >=3: spin normal lalu Lucky hingga Secret atau rollback jika habis.
+-- false = Lewati seluruh pencarian/pemeriksaan/popup Ability Secret.
+--         Popup hasil Style tetap berjalan normal.
+local SPIN_SECRET_ABILITY = true
+local MIN_LUCKY_ABILITY_START = 3 -- 0/1/2: STOP; >=3: boleh mulai
 
 local MAX_LUCKY_TOTAL = 30
 local MAX_LUCKY_STYLE_1 = SPIN_TWO_STYLES and math.ceil(MAX_LUCKY_TOTAL / 2) or MAX_LUCKY_TOTAL
@@ -36,6 +53,15 @@ local MAX_LUCKY_STYLE_2 = math.floor(MAX_LUCKY_TOTAL / 2)
 local function __vlNormalizeStyleName(name)
     if type(name) ~= "string" then return "" end
     return name:match("^%s*(.-)%s*$"):lower()
+end
+
+local function __vlSkipPity(styleName)
+    local target = __vlNormalizeStyleName(styleName)
+    if target == "" then return false end
+    for _, name in ipairs(AVOID_PITY) do
+        if target == __vlNormalizeStyleName(name) then return true end
+    end
+    return false
 end
 
 local function __vlIsFirst(name)
@@ -51,7 +77,7 @@ end
 -- Konfigurasi default mempertahankan nama data lama agar kompatibel.
 local function __vlConfigSuffix()
     -- Pisahkan state mode solo dari mode dua style agar budget, cache, dan
-    -- state mode berbeda tidak tertukar ketika true/false diganti.
+    -- state hasil akhir tidak tertukar ketika true/false diganti.
     if not SPIN_TWO_STYLES then
         return "_SOLO_" .. __vlSafeName(FIRST_STYLE_NAME)
     end
@@ -70,6 +96,7 @@ end
 
 assert(__vlNormalizeStyleName(FIRST_STYLE_NAME) ~= "", "STYLE 1 kosong")
 assert(type(SPIN_TWO_STYLES) == "boolean", "SPIN_TWO_STYLES harus true atau false")
+assert(type(SPIN_SECRET_ABILITY) == "boolean", "SPIN_SECRET_ABILITY harus true atau false")
 if SPIN_TWO_STYLES then
     assert(__vlNormalizeStyleName(SECOND_STYLE_NAME) ~= "", "STYLE 2 kosong")
     assert(not __vlIsFirst(SECOND_STYLE_NAME), "STYLE 1 dan STYLE 2 tidak boleh sama")
@@ -81,7 +108,10 @@ print("[STYLE CONFIG] Mode=" .. (SPIN_TWO_STYLES and "DUA STYLE" or "SATU STYLE"
         and (tostring(MAX_LUCKY_STYLE_1) .. "+" .. tostring(MAX_LUCKY_STYLE_2)
             .. " (total maksimal " .. tostring(MAX_LUCKY_TOTAL) .. ")")
         or ("maksimal " .. tostring(MAX_LUCKY_STYLE_1) .. " untuk satu style"))
-    .. " | Pity dari GUI ID Scanner")
+    .. " | Pity mengikuti AVOID_PITY dan GUI ID Scanner"
+    .. (SPIN_SECRET_ABILITY
+        and " | Ability Secret=AKTIF (minimal 1, cek inventori dulu)"
+        or " | Ability Secret=NONAKTIF (tanpa cek/spin/popup Ability)"))
 
 -- Integrasi SCAN GUI dari Style_IDScanner_All.lua.
 -- DisplayName/label hanya dipakai untuk MENCARI entri yang sesuai;
@@ -137,8 +167,8 @@ local function __vlResolveStylePityId(_unusedStyleMod, displayName, pityList)
     return nil, "Scanner: nama " .. displayName .. " belum muncul pada daftar Secret Pity"
 end
 
--- VERSION: v1.0.86-ANY-TEAM-BOOT-FIX | batas 30 Lucky / 15+15; Kisuki dan Style 2 fallback setara pada semua mode
--- Popup target hanya bergantung pada kepemilikan style.
+-- VERSION: v1.0.91-ABILITY-PENDING-CHECKPOINT-FIX | hasil akhir lokal.
+-- Popup hasil Style dan Ability ditampilkan berurutan setelah seluruh fase berhenti.
 -- FIX 1.0.49: self-recover startup/team/Return gate + visible leveling diagnostics.
 
 -- v1.0.54: budget Lucky Spins per akun dan per fase, persisten saat rejoin.
@@ -178,8 +208,14 @@ local function makePersistentLuckyBudget(userId, phase, maximum)
         if last == -1 then state.last = nil end
         state.rollbackPending = pending == "1"
         -- Budget lama yang telah terpakai dipertahankan sampai rollback.
-        state.limit = legacy and (used > 0 and maximum or nil)
-            or (limit == -1 and nil or limit)
+        -- Lua: (true and nil or -1) menghasilkan -1, bukan nil.
+        if legacy then
+            state.limit = used > 0 and maximum or nil
+        elseif limit == -1 then
+            state.limit = nil
+        else
+            state.limit = limit
+        end
         -- Data budget lama bisa mencatat limit 30 untuk tiap fase.
         -- Turunkan ke limit baru TANPA menghapus jumlah Lucky yang telah dipakai.
         if type(state.limit) == "number" then
@@ -316,23 +352,23 @@ do
                     b.TextSize = 12
                     b.TextWrapped = true
                     b.ZIndex = 50
-                    b.Text = "TWINS v1.0.86-ANY-TEAM-BOOT-FIX: AutoExecute masuk; menunggu inisialisasi..."
+                    b.Text = "TWINS v1.0.91-ABILITY-PENDING-CHECKPOINT-FIX: AutoExecute masuk; menunggu inisialisasi..."
                     b.Parent = screen
                     Instance.new("UICorner", b).CornerRadius = UDim.new(0, 8)
                 end
-                print("[TWINS BOOT v1.0.86-ANY-TEAM-BOOT-FIX] File mulai dijalankan; panel awal dibuat")
+                print("[TWINS BOOT v1.0.91-ABILITY-PENDING-CHECKPOINT-FIX] File mulai dijalankan; panel awal dibuat")
             end)
-            if not ok then warn("[TWINS BOOT v1.0.86-ANY-TEAM-BOOT-FIX] " .. tostring(err)) end
+            if not ok then warn("[TWINS BOOT v1.0.91-ABILITY-PENDING-CHECKPOINT-FIX] " .. tostring(err)) end
         end)
     end)
-    if not okBoot then warn("[TWINS BOOT v1.0.86-ANY-TEAM-BOOT-FIX] " .. tostring(errBoot)) end
+    if not okBoot then warn("[TWINS BOOT v1.0.91-ABILITY-PENDING-CHECKPOINT-FIX] " .. tostring(errBoot)) end
 end
 
 -- =====================================================================
 -- ADD-ON TARGET KEDUA v1.0.69: Yogan -> SANJU
 -- Perubahan v1.0.47:
 --  * IsLoaded di baris paling atas; RUN_KEY memakai JobId (tidak terkunci).
---  * Pemilihan slot: Common > aman > fallback Kisuki (DisplayName) atau Style 2; target Style 1 dilindungi.
+--  * Pemilihan slot: Common > aman > fallback Sanju atau Kisuki; target Style 1 dilindungi.
 --  * chooseSafeStyleSlot lebih tahan (SelectSlot tunggu 10 dtk, tidak stop
 --    hanya karena data belum sinkron).
 --  * Menu Styles dibuka sebelum mencari tombol Secret Pity Sanju.
@@ -398,17 +434,17 @@ do
                     end
                     twinsDebugButton = button
                     button.Visible = true
-                    button.Text = "TWINS v1.0.86-ANY-TEAM-BOOT-FIX: " .. twinsLastStatus .. "\nTap untuk COPY debug"
+                    button.Text = "TWINS v1.0.91-ABILITY-PENDING-CHECKPOINT-FIX: " .. twinsLastStatus .. "\nTap untuk COPY debug"
                     return true
                 end
                 local function twinsStatus(message)
                     twinsLastStatus = tostring(message)
-                    local line = "[TWINS v1.0.86-ANY-TEAM-BOOT-FIX] " .. twinsLastStatus
+                    local line = "[TWINS v1.0.91-ABILITY-PENDING-CHECKPOINT-FIX] " .. twinsLastStatus
                     twinsLogs[#twinsLogs + 1] = line
                     if #twinsLogs > 120 then table.remove(twinsLogs, 1) end
                     print(line)
                     if twinsDebugButton and twinsDebugButton.Parent then
-                        twinsDebugButton.Text = "TWINS v1.0.86-ANY-TEAM-BOOT-FIX: " .. twinsLastStatus
+                        twinsDebugButton.Text = "TWINS v1.0.91-ABILITY-PENDING-CHECKPOINT-FIX: " .. twinsLastStatus
                             .. "\nTap untuk COPY debug"
                     end
                 end
@@ -424,7 +460,7 @@ do
                     if #twinsLogs > 350 then table.remove(twinsLogs, 1) end
                     twinsLastStatus = line
                     if twinsDebugButton and twinsDebugButton.Parent then
-                        twinsDebugButton.Text = "v1.0.86-ANY-TEAM-BOOT-FIX: " .. line:sub(1, 170)
+                        twinsDebugButton.Text = "v1.0.91-ABILITY-PENDING-CHECKPOINT-FIX: " .. line:sub(1, 170)
                             .. "\nTap untuk COPY debug"
                     end
                 end
@@ -680,6 +716,8 @@ do
                     end
                 end)
 
+                -- Dynamic Ability lookup: data GetActive dapat berupa daftar
+                -- atau dictionary. Ambil rarity dari modul, bukan ID manual.
                 local function loadAbility()
                     if not abilityModA then
                         local content = RSA:FindFirstChild("Content")
@@ -695,52 +733,92 @@ do
                             pcall(function() abilityA = knit.GetController("AbilityController") end)
                         end
                     end
-                    if not abilityModA or not abilityA or not abilityA.Abilities or not abilityA.LuckySpins then
+                    if not abilityModA or not abilityA or not abilityA.Abilities then
                         return false
                     end
                     if not rarityMap then
                         local ok, active = pcall(function() return abilityModA:GetActive() end)
                         if not ok or type(active) ~= "table" then return false end
                         local map = {}
-                        for _, data in pairs(active) do
-                            if type(data) == "table" and type(data.Id) == "string" then
-                                map[data.Id] = data.Rarity
-                                abilityNames[data.Id] = data.DisplayName or data.Id
+                        for key, data in pairs(active) do
+                            if type(data) == "table" then
+                                local id = data.Id or data.ID or key
+                                if type(id) == "string" then
+                                    map[id] = data.Rarity
+                                    abilityNames[id] = data.DisplayName or id
+                                end
                             end
                         end
                         rarityMap = map
                     end
                     return true
                 end
-
+                local function lookupAbilityRarity(id)
+                    if type(id) ~= "string" then return nil end
+                    if not loadAbility() then return nil end
+                    if rarityMap and rarityMap[id] ~= nil then return rarityMap[id] end
+                    local ok, def = pcall(function() return abilityModA:Get(id) end)
+                    if ok and type(def) == "table" then
+                        if rarityMap then rarityMap[id] = def.Rarity end
+                        abilityNames[id] = def.DisplayName or id
+                        return def.Rarity
+                    end
+                    return nil
+                end
+                local function abilitySecretRarity(rarity)
+                    return rarity == 0 or (type(rarity) == "string"
+                        and rarity:lower() == "secret")
+                end
                 local function hasSecretAbility()
                     if not loadAbility() then return nil end
                     local slots = readSignal(abilityA.Abilities)
                     if type(slots) ~= "table" then return nil end
+                    local seen, unknown = false, false
                     for _, id in pairs(slots) do
-                        if rarityMap[id] == 0 then return true end
+                        seen = true
+                        local rarity = lookupAbilityRarity(id)
+                        if abilitySecretRarity(rarity) then return true end
+                        if rarity == nil then unknown = true end
                     end
+                    if not seen or unknown then return nil end
                     return false
                 end
 
-                local showPopup
-
-                showPopup = function(popupText)
-                    publishHistory("STYLE", FIRST_STYLE_NAME, true)
-                    if SPIN_TWO_STYLES then
-                        publishHistory("STYLE", SECOND_STYLE_NAME, true)
-                    end
-                    local ownedSlots = abilityA and abilityA.Abilities and readSignal(abilityA.Abilities)
-                    if type(ownedSlots) == "table" and type(rarityMap) == "table" then
-                        for _, abilityId in pairs(ownedSlots) do
-                            if rarityMap[abilityId] == 0 then
-                                publishHistory("ABILITY SECRET", abilityNames[abilityId] or abilityId, true)
-                                break
-                            end
+                local function knownSecretName()
+                    if not abilityA or not abilityA.Abilities then return nil end
+                    local slots = readSignal(abilityA.Abilities)
+                    if type(slots) ~= "table" then return nil end
+                    for _, id in pairs(slots) do
+                        if abilitySecretRarity(lookupAbilityRarity(id)) then
+                            return abilityNames[id] or tostring(id)
                         end
                     end
-                    if displayed or playerGuiA:FindFirstChild(POPUP_NAME) then return end
-                    displayed = true
+                    return nil
+                end
+                local showPopup, hasSanju
+                -- Catat hasil terminal lokal; popup tetap menunggu seluruh fase.
+                local finalReport = {}
+                local function recordFinalResult(hasTwins, reason)
+                    if type(hasTwins) == "boolean" then
+                        finalReport.hasTwins = hasTwins
+                        finalReport.styleReason = reason or "FINAL"
+                    end
+                end
+                -- Jembatan status akhir lokal dari fase pertama.
+                local noSlotFirstOkazuKey = "__VL_FIRST_THE_TWINS_NO_SLOT_" .. tostring(playerA.UserId) .. __vlConfigSuffix()
+                env["__VL_FINAL_RESULT_" .. tostring(playerA.UserId) .. __vlConfigSuffix()] = recordFinalResult
+
+                -- v1.0.84: setiap kondisi final mendapat popup sendiri; jika
+                -- dua kondisi terjadi berdekatan, popup ditampilkan berurutan.
+                -- Popup hasil STOP tidak menandai Style sebagai target berhasil.
+                local popupQueue, popupSeen = {}, {}
+                local popupOpen = false
+                local function pumpPopup()
+                    if popupOpen or #popupQueue == 0 or not playerA.Parent then return end
+                    popupOpen = true
+                    local item = table.remove(popupQueue, 1)
+                    local old = playerGuiA:FindFirstChild(POPUP_NAME)
+                    if old then old:Destroy() end
                     local doneGui = Instance.new("ScreenGui")
                     doneGui.Name = POPUP_NAME
                     doneGui.ResetOnSpawn = false
@@ -758,70 +836,881 @@ do
                     shade.Parent = doneGui
 
                     local card = Instance.new("Frame")
-                    card.Name = "SuccessCard"
+                    card.Name = "ResultCard"
                     card.AnchorPoint = Vector2.new(0.5, 0.5)
                     card.Position = UDim2.fromScale(0.5, 0.5)
-                    card.Size = UDim2.fromOffset(340, 118)
+                    card.Size = UDim2.fromOffset(365, 155)
                     card.BackgroundColor3 = Color3.fromRGB(20, 23, 32)
                     card.BorderSizePixel = 0
                     card.Parent = shade
-                    local round = Instance.new("UICorner")
-                    round.CornerRadius = UDim.new(0, 10)
-                    round.Parent = card
+                    Instance.new("UICorner", card).CornerRadius = UDim.new(0, 10)
                     local border = Instance.new("UIStroke")
                     border.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
-                    border.Color = Color3.fromRGB(212, 175, 55)
-                    border.Thickness = 1.2
+                    border.Color = item.warning and Color3.fromRGB(236, 175, 77)
+                        or Color3.fromRGB(100, 211, 150)
+                    border.Thickness = 1.4
                     border.Parent = card
 
-                    local check = Instance.new("TextLabel")
-                    check.Name = "CheckIcon"
-                    check.Size = UDim2.fromOffset(25, 25)
-                    check.Position = UDim2.fromOffset(13, 14)
-                    check.BackgroundColor3 = Color3.fromRGB(39, 150, 95)
-                    check.BorderSizePixel = 0
-                    check.Text = "✓"
-                    check.TextSize = 18
-                    check.Font = Enum.Font.GothamBold
-                    check.TextColor3 = Color3.fromRGB(255, 255, 255)
-                    check.Parent = card
-                    local circle = Instance.new("UICorner")
-                    circle.CornerRadius = UDim.new(1, 0)
-                    circle.Parent = check
+                    local titleLabel = Instance.new("TextLabel")
+                    titleLabel.Name = "StatusTitle"
+                    titleLabel.BackgroundTransparency = 1
+                    titleLabel.Position = UDim2.fromOffset(17, 13)
+                    titleLabel.Size = UDim2.new(1, -34, 0, 25)
+                    titleLabel.Text = item.title
+                    titleLabel.TextXAlignment = Enum.TextXAlignment.Left
+                    titleLabel.TextColor3 = item.warning and Color3.fromRGB(248, 190, 105)
+                        or Color3.fromRGB(160, 243, 195)
+                    titleLabel.Font = Enum.Font.GothamBold
+                    titleLabel.TextSize = 16
+                    titleLabel.Parent = card
 
                     local message = Instance.new("TextLabel")
                     message.Name = "Message"
                     message.BackgroundTransparency = 1
-                    message.Size = UDim2.fromOffset(284, 58)
-                    message.Position = UDim2.fromOffset(44, 10)
-                    message.Text = "Sudah Mendapatkan Target\n" .. tostring(popupText or (SPIN_TWO_STYLES and (FIRST_STYLE_NAME .. " + " .. SECOND_STYLE_NAME) or FIRST_STYLE_NAME))
+                    message.Position = UDim2.fromOffset(17, 42)
+                    message.Size = UDim2.new(1, -34, 0, 68)
+                    message.Text = item.detail
                     message.TextWrapped = true
                     message.TextYAlignment = Enum.TextYAlignment.Top
                     message.TextXAlignment = Enum.TextXAlignment.Left
                     message.TextColor3 = Color3.fromRGB(245, 245, 245)
-                    message.Font = Enum.Font.GothamBold
-                    message.TextSize = 14
+                    message.Font = Enum.Font.Gotham
+                    message.TextSize = 13
                     message.Parent = card
 
                     local okButton = Instance.new("TextButton")
                     okButton.Name = "OK"
                     okButton.AnchorPoint = Vector2.new(1, 1)
-                    okButton.Position = UDim2.new(1, -12, 1, -11)
-                    okButton.Size = UDim2.fromOffset(65, 28)
+                    okButton.Position = UDim2.new(1, -13, 1, -12)
+                    okButton.Size = UDim2.fromOffset(74, 29)
                     okButton.BackgroundColor3 = Color3.fromRGB(212, 175, 55)
-                    okButton.BorderSizePixel = 0
                     okButton.Text = "OK"
-                    okButton.TextColor3 = Color3.fromRGB(0, 0, 0)
                     okButton.Font = Enum.Font.GothamBold
                     okButton.TextSize = 13
+                    okButton.TextColor3 = Color3.fromRGB(0, 0, 0)
                     okButton.Parent = card
-                    local okRound = Instance.new("UICorner")
-                    okRound.CornerRadius = UDim.new(0, 6)
-                    okRound.Parent = okButton
+                    Instance.new("UICorner", okButton).CornerRadius = UDim.new(0, 6)
                     okButton.Activated:Connect(function()
                         if doneGui.Parent then doneGui:Destroy() end
+                        popupOpen = false
+                        pumpPopup()
                     end)
                 end
+                -- Simpan rincian saja. Hanya flushFinalPopups yang boleh membuka hasil.
+                local popupDetails = {}
+                showPopup = function(detail, kind)
+                    if kind and kind ~= "ABILITY_NO_SLOT" and type(detail) == "string" then
+                        popupDetails[kind] = detail
+                    end
+                end
+                local function renderFinalPopup(detail, kind)
+                    kind = kind or "STYLES_COMPLETE"
+                    -- Nonaktifkan hanya popup Ability; popup Style tidak terpengaruh.
+                    if not SPIN_SECRET_ABILITY and kind:sub(1, 8) == "ABILITY_" then return end
+                    if popupSeen[kind] then return end
+                    if kind == "STYLES_COMPLETE" then
+                        if hasFirstTarget() ~= true then return end
+                        if SPIN_TWO_STYLES and hasSanju() ~= true then return end
+                        publishHistory("STYLE", FIRST_STYLE_NAME, true)
+                        if SPIN_TWO_STYLES then publishHistory("STYLE", SECOND_STYLE_NAME, true) end
+                    elseif kind == "ABILITY_ALREADY" or kind == "ABILITY_FOUND" then
+                        if hasSecretAbility() ~= true then return end
+                        publishHistory("ABILITY SECRET", knownSecretName() or "Secret", true)
+                    end
+                    local title, body, warning
+                    if kind == "NO_SLOT_STYLE1" then
+                        title, body, warning = "STOP - Slot Style 1 penuh",
+                            "Tidak ada slot yang boleh ditimpa untuk mencari " .. FIRST_STYLE_NAME
+                            .. ". Style 1 belum didapat.", true
+                    elseif kind == "NO_SLOT_STYLE2" then
+                        title, body, warning = "STOP - Slot Style 2 penuh",
+                            "Tidak ada slot yang boleh ditimpa untuk mencari " .. SECOND_STYLE_NAME
+                            .. ". " .. FIRST_STYLE_NAME .. " tetap disimpan.", true
+                    elseif kind == "ABILITY_ALREADY" then
+                        title, body = "Ability Secret sudah ada",
+                            "Sudah memiliki minimal 1 Ability Secret: "
+                            .. tostring(knownSecretName() or "Secret") .. ". Tidak spin Ability lagi."
+                    elseif kind == "ABILITY_FOUND" then
+                        title, body = "Ability Secret didapat!",
+                            "Target minimal 1 Ability Secret terpenuhi: "
+                            .. tostring(knownSecretName() or "Secret") .. ". Spin Ability dihentikan."
+                    elseif kind == "ABILITY_LOW_LUCKY" then
+                        title, body, warning = "STOP TOTAL - Lucky Ability <=2",
+                            "Lucky Ability awal terlalu sedikit dan belum ada Secret. Tidak spin atau rollback.", true
+                    elseif kind == "ABILITY_CHECKPOINT_MISMATCH" then
+                        title, body, warning = "STOP - Checkpoint Style berbeda",
+                            "Rollback belum aman diverifikasi. Checkpoint dipertahankan; Ability dihentikan.", true
+                    elseif kind == "ABILITY_ROLLBACK_FAILED" then
+                        title, body, warning = "STOP - Rollback Ability gagal",
+                            "Saldo tidak pulih. Spin ditahan untuk melindungi sisa saldo; checkpoint dipertahankan.", true
+                    elseif kind == "LOW_LUCKY_STYLE2" then
+                        title, body, warning = "STOP - Lucky Style tidak cukup",
+                            FIRST_STYLE_NAME .. " tersimpan. Lucky awal fase kedua <=3, pencarian " .. SECOND_STYLE_NAME .. " dihentikan.", true
+                    else
+                        title, body = "Sudah Mendapatkan Target",
+                            SPIN_TWO_STYLES and (FIRST_STYLE_NAME .. " + " .. SECOND_STYLE_NAME)
+                            or FIRST_STYLE_NAME
+                    end
+                    if type(detail) == "string" and detail ~= ""
+                        and kind ~= "STYLES_COMPLETE" then
+                        body = body .. "\n" .. detail
+                    end
+                    popupSeen[kind] = true
+                    popupQueue[#popupQueue + 1] = {title=title, detail=body, warning=warning}
+                    pumpPopup()
+                end
+
+                -- v1.0.86: Ability hanya berjalan jika SPIN_SECRET_ABILITY=true setelah Style berakhir (sukses / NO SLOT).
+                -- Saldo habis tanpa Secret => rollback; bukan STOP final.
+                -- Cek Secret lebih dahulu. Jangan spin ulang bila sudah punya 1.
+                local abilityWorkerStarted = false
+                local abilityWorkerFinished = false
+                local abilityLockedSlot = nil
+                local abilityHasRolled = false
+                local abilityLastReport = -100
+
+                local function abilityStatus(message)
+                    twinsStatus("[ABILITY SECRET] " .. tostring(message))
+                end
+                local function abilityRarity(id)
+                    return lookupAbilityRarity(id)
+                end
+                local function abilityRarityNumber(id)
+                    local rarity = abilityRarity(id)
+                    if type(rarity) == "number" then return rarity end
+                    local names = {common=5, rare=4, epic=3, legendary=2, godly=1,
+                        secret=0, ultra=-1, evo=-2, evolution=-2}
+                    if type(rarity) == "string" then return names[rarity:lower()] end
+                    return nil
+                end
+                local function abilityInventory()
+                    if not loadAbility() then return nil end
+                    return readSignal(abilityA.Abilities)
+                end
+                local function getAbilityActiveSlot()
+                    local current = abilityA and (abilityA.CurrentAbilitySlot
+                        or abilityA.CurrentSlot or abilityA.SelectedAbilitySlot)
+                    if not current then
+                        current = teamA and (teamA.CurrentAbilitySlot or teamA.SelectedAbilitySlot)
+                    end
+                    if type(current) == "number" then return current end
+                    return tonumber(readSignal(current))
+                end
+                local function findAbilityRemote(remoteName)
+                    local packages = RSA:FindFirstChild("Packages")
+                    local index = packages and packages:FindFirstChild("_Index")
+                    if not index then return nil end
+                    for _, folder in ipairs(index:GetChildren()) do
+                        local knitFolder = folder:FindFirstChild("knit")
+                        local services = knitFolder and knitFolder:FindFirstChild("Services")
+                        local service = services and services:FindFirstChild("AbilityService")
+                        local rf = service and service:FindFirstChild("RF")
+                        local remote = rf and rf:FindFirstChild(remoteName)
+                        if remote and remote:IsA("RemoteFunction") then return remote end
+                    end
+                    return nil
+                end
+                local function abilitySafeSlot()
+                    local slots = abilityInventory()
+                    if type(slots) ~= "table" then return nil, "Inventori Ability belum siap" end
+                    if hasSecretAbility() == true then return "SECRET" end
+                    -- Slot yang sebelumnya sudah dipilih aman tetap menjadi
+                    -- target spin sampai Secret, walaupun hasil sementara Ultra/Evo.
+                    if abilityLockedSlot then
+                        local id = slots[abilityLockedSlot] or slots[tostring(abilityLockedSlot)]
+                        if type(id) ~= "string" then
+                            return nil, "Slot Ability terkunci belum tersedia"
+                        end
+                        local active = getAbilityActiveSlot()
+                        if not active then
+                            local count = 0
+                            for key in pairs(slots) do
+                                if tonumber(key) then count += 1 end
+                            end
+                            if count == 1 then active = abilityLockedSlot end
+                        end
+                        if not active then
+                            return nil, "Tidak dapat memverifikasi slot Ability aktif"
+                        end
+                        return abilityLockedSlot, active
+                    end
+                    local entries = {}
+                    local unknown = false
+                    for key, id in pairs(slots) do
+                        local idx = tonumber(key)
+                        if idx and idx >= 1 and idx % 1 == 0 then
+                            if type(id) ~= "string" then
+                                unknown = true
+                            else
+                                local rarity = abilityRarityNumber(id)
+                                if rarity == nil then unknown = true
+                                elseif rarity > 0 then
+                                    entries[#entries + 1] = {slot=idx, rank=6-rarity}
+                                end
+                            end
+                        end
+                    end
+                    if #entries == 0 then
+                        if unknown then return nil, "Rarity Ability belum terbaca" end
+                        local slotCount = 0
+                        for key in pairs(slots) do
+                            if tonumber(key) then slotCount += 1 end
+                        end
+                        if slotCount == 0 then
+                            return nil, "Slot Ability belum dimuat"
+                        end
+                        return false, "NO_SLOT"
+                    end
+                    table.sort(entries, function(a,b)
+                        if a.rank ~= b.rank then return a.rank < b.rank end
+                        return a.slot < b.slot
+                    end)
+                    local active = getAbilityActiveSlot()
+                    local chosen = entries[1].slot
+                    if not active then
+                        -- Satu slot tidak membutuhkan pemindahan jika hanya satu
+                        -- entri; selain itu tahan spin agar tidak menimpa slot lain.
+                        local n = 0
+                        for key in pairs(slots) do if tonumber(key) then n += 1 end end
+                        if n ~= 1 then
+                            return nil, "CurrentAbilitySlot belum tersedia; tidak menebak slot aktif"
+                        end
+                        abilityLockedSlot = chosen
+                        return chosen, chosen
+                    end
+                    -- Jika slot aktif memiliki prioritas setara, jangan pindah.
+                    for _, e in ipairs(entries) do
+                        if e.slot == active and e.rank == entries[1].rank then
+                            chosen = active; break
+                        end
+                    end
+                    return chosen, active
+                end
+                local function selectAbilitySlot(slot, active)
+                    if slot == active then return true end
+                    local remote = findAbilityRemote("SelectSlot")
+                    if not remote then return false, "AbilityService.SelectSlot tidak ditemukan" end
+                    local ok, result = pcall(remote.InvokeServer, remote, slot)
+                    if not ok or result == false then return false, tostring(result) end
+                    for _ = 1, 35 do
+                        if getAbilityActiveSlot() == slot then return true end
+                        task.wait(0.2)
+                    end
+                    return false, "Perubahan slot Ability tidak terkonfirmasi"
+                end
+                local function abilityBalances()
+                    local normal = abilityA and abilityA.Spins and readSignal(abilityA.Spins)
+                    local lucky = abilityA and abilityA.LuckySpins and readSignal(abilityA.LuckySpins)
+                    return normal, lucky
+                end
+                -- Checkpoint Style sebelum spin Ability. Rejoin normal sekali untuk
+                -- menyimpan hasil Style, lalu cocokkan inventori setelah masuk kembali.
+                local abilitySave = {
+                    key = "VL_Ability_Checkpoint_v186_" .. tostring(playerA.UserId) .. __vlConfigSuffix(),
+                    session = game:GetService("HttpService"):GenerateGUID(false),
+                    inFlight = false, lastAttempt = -100, lastNotice = -100,
+                }
+                function abilitySave.notice(message)
+                    if os.clock() - abilitySave.lastNotice >= 8 then
+                        abilitySave.lastNotice = os.clock()
+                        abilityStatus(message)
+                    end
+                end
+                function abilitySave.signature()
+                    if not teamA then
+                        local knit = getKnit()
+                        if knit then pcall(function() teamA = knit.GetController("TeamSelectionController") end) end
+                    end
+                    local slots = readSignal(teamA and teamA.Styles)
+                    if type(slots) ~= "table" then return nil end
+                    local parts = {}
+                    for key, id in pairs(slots) do
+                        local idx = tonumber(key)
+                        if idx and idx >= 1 and idx % 1 == 0 then
+                            if type(id) ~= "string" or id == "" then return nil end
+                            parts[#parts + 1] = tostring(idx) .. "=" .. id
+                        end
+                    end
+                    if #parts == 0 then return nil end
+                    table.sort(parts)
+                    return table.concat(parts, "|")
+                end
+                function abilitySave.read()
+                    local raw
+                    if typeof(readfile) == "function" then
+                        pcall(function() raw = readfile(abilitySave.key .. ".txt") end)
+                    end
+                    if type(raw) ~= "string" or raw == "" then
+                        pcall(function() raw = TPA:GetTeleportSetting(abilitySave.key) end)
+                    end
+                    if type(raw) ~= "string" or raw == "" then return nil end
+                    local ok, data = pcall(function() return game:GetService("HttpService"):JSONDecode(raw) end)
+                    if ok and type(data) == "table" and type(data.style) == "string"
+                        and type(data.origin) == "string" and type(data.normal) == "number"
+                        and type(data.lucky) == "number" then return data end
+                    return nil
+                end
+                function abilitySave.write(data)
+                    local raw = game:GetService("HttpService"):JSONEncode(data)
+                    local fileOK = false
+                    if typeof(writefile) == "function" then
+                        fileOK = pcall(writefile, abilitySave.key .. ".txt", raw)
+                    end
+                    local teleportOK = pcall(function() TPA:SetTeleportSetting(abilitySave.key, raw) end)
+                    return fileOK or teleportOK
+                end
+                function abilitySave.clear()
+                    if typeof(delfile) == "function" then pcall(delfile, abilitySave.key .. ".txt") end
+                    pcall(function() TPA:SetTeleportSetting(abilitySave.key, "") end)
+                end
+                pcall(function()
+                    TPA.TeleportInitFailed:Connect(function(p, result, message)
+                        if p == playerA and abilitySave.inFlight then
+                            abilitySave.inFlight = false
+                            abilityStatus("Teleport Ability gagal: " .. tostring(result) .. " / " .. tostring(message))
+                        end
+                    end)
+                end)
+                -- Cek hanya sebelum memulai siklus. Checkpoint yang sah membawa
+                -- izin >=3 lintas rejoin, sehingga 2/1/0 karena spin bukan STOP.
+                function abilitySave.initialGate()
+                    if abilitySave.allowed then return true end
+                    local _, lucky = abilityBalances()
+                    if type(lucky) ~= "number" or lucky < 0 then return false end
+                    local data = abilitySave.read()
+                    local sig = abilitySave.signature()
+                    -- Tangani mismatch sebelum STOP saldo rendah agar checkpoint pending tidak terhapus.
+                    if data and not sig then return false end
+                    if data and data.style ~= sig then return true end
+                    if data and data.style == sig
+                        and data.lucky >= MIN_LUCKY_ABILITY_START
+                        and (data.rollback or data.prepared == true or data.origin ~= abilitySave.session) then
+                        abilitySave.allowed = true
+                        return true
+                    end
+                    if lucky < MIN_LUCKY_ABILITY_START then
+                        -- Hindari STOP karena data sementara 0 saat baru join.
+                        for _ = 1, 3 do
+                            task.wait(0.4)
+                            if hasSecretAbility() ~= false then return false end
+                            local _, checkLucky = abilityBalances()
+                            if type(checkLucky) ~= "number" or checkLucky ~= lucky then return false end
+                        end
+                        abilityWorkerFinished = true
+                        finalReport.ability = "ABILITY_LOW_LUCKY"
+                        finalReport.lucky = lucky
+                        abilitySave.clear()
+                        abilityStatus("STOP TOTAL: Lucky Ability awal " .. tostring(lucky)
+                            .. " (<=2); tanpa spin/rollback")
+                        pcall(showPopup, "Saldo Lucky Ability: " .. tostring(lucky), "ABILITY_LOW_LUCKY")
+                        return false
+                    end
+                    abilitySave.allowed = true
+                    abilityStatus("Lucky Ability awal " .. tostring(lucky)
+                        .. " (>=3); pencarian diizinkan hingga Secret atau rollback")
+                    return true
+                end
+                function abilitySave.ready()
+                    -- Teleport tanpa callback sukses/gagal tidak boleh mengunci worker selamanya.
+                    if abilitySave.inFlight and os.clock() - abilitySave.lastAttempt > 35 then
+                        abilitySave.inFlight = false
+                        abilityStatus("Teleport Ability belum terkonfirmasi; cek ulang sebelum mencoba lagi")
+                    end
+                    local sig = abilitySave.signature()
+                    local normal, lucky = abilityBalances()
+                    if not sig or type(normal) ~= "number" or type(lucky) ~= "number" then
+                        if type(abilitySave.mismatchKey) == "string" and abilitySave.mismatchKey:sub(1, 6) == "STYLE:" then
+                            abilitySave.mismatchKey = nil
+                        end
+                        abilitySave.notice("Menunggu inventori Style dan saldo Ability sebelum checkpoint")
+                        return false
+                    end
+                    local data = abilitySave.read()
+                    -- FIX mismatch: verifikasi inventori dan saldo sebelum mengganti checkpoint.
+                    if data and data.style ~= sig then
+                        if abilitySave.inFlight then return false end
+                        local mismatchKey = "STYLE:" .. data.origin .. ":" .. data.style
+                            .. ":" .. sig .. ":" .. tostring(normal) .. ":" .. tostring(lucky)
+                            .. ":" .. tostring(data.rollback) .. ":" .. tostring(data.prepared)
+                            .. ":" .. tostring(data.normal) .. ":" .. tostring(data.lucky)
+                        local now = os.clock()
+                        if abilitySave.mismatchKey ~= mismatchKey then
+                            abilitySave.mismatchKey = mismatchKey
+                            abilitySave.mismatchSince = now
+                            abilityStatus("Checkpoint Style berbeda | lama=" .. data.style
+                                .. " | aktual=" .. sig .. " | rollback=" .. tostring(data.rollback))
+                        end
+                        if now - abilitySave.mismatchSince < 5 or normal < 0 or lucky < 0 then
+                            return false
+                        end
+                        if hasSecretAbility() ~= false or abilitySave.signature() ~= sig then return false end
+                        local checkNormal, checkLucky = abilityBalances()
+                        if checkNormal ~= normal or checkLucky ~= lucky then return false end
+                        local current = abilitySave.read()
+                        if not current or current.origin ~= data.origin or current.style ~= data.style
+                            or current.rollback ~= data.rollback or current.prepared ~= data.prepared
+                            or current.rollbackSession ~= data.rollbackSession
+                            or current.normal ~= data.normal or current.lucky ~= data.lucky then return false end
+                        if data.rollback ~= false then
+                            -- Hanya pemulihan checkpoint pending dari SESI LAMA.
+                            -- Jangan anggap rollback berhasil, jangan kirim rollback dari jalur ini.
+                            local oldSession = data.rollback == true
+                                and type(data.rollbackSession) == "string" and data.rollbackSession ~= ""
+                                and data.rollbackSession ~= abilitySave.session
+                                and data.origin ~= abilitySave.session
+                            local actualSlots = readSignal(teamA and teamA.Styles)
+                            local firstPresent, secondPresent = false, not SPIN_TWO_STYLES
+                            if type(actualSlots) == "table" then
+                                for key, id in pairs(actualSlots) do
+                                    if tonumber(key) and type(id) == "string" then
+                                        local name = styleName(id)
+                                        if __vlIsFirst(name) then firstPresent = true end
+                                        if __vlIsSecond(name) then secondPresent = true end
+                                    end
+                                end
+                            end
+                            local detail = "Normal=" .. tostring(normal) .. "/" .. tostring(data.normal)
+                                .. " | Lucky=" .. tostring(lucky) .. "/" .. tostring(data.lucky)
+                                .. " | sesi lama=" .. tostring(oldSession)
+                                .. " | target aktual=" .. tostring(firstPresent) .. "/" .. tostring(secondPresent)
+                            if not oldSession or not firstPresent or not secondPresent then
+                                abilityWorkerFinished = true
+                                finalReport.ability = "ABILITY_CHECKPOINT_MISMATCH"
+                                abilityStatus("STOP: checkpoint pending belum aman untuk diganti; " .. detail)
+                                pcall(showPopup, detail, "ABILITY_CHECKPOINT_MISMATCH")
+                                return false
+                            end
+                            if lucky < MIN_LUCKY_ABILITY_START then
+                                abilityWorkerFinished = true
+                                finalReport.ability = "ABILITY_LOW_LUCKY"
+                                finalReport.lucky = lucky
+                                abilityStatus("STOP TOTAL: Lucky aktual <=2; checkpoint pending disimpan; " .. detail)
+                                pcall(showPopup, detail, "ABILITY_LOW_LUCKY")
+                                return false
+                            end
+                            -- Arsipkan checkpoint sebelum membuat baseline normal baru.
+                            local archive = abilitySave.key .. "_pending_backup_" .. abilitySave.session .. ".txt"
+                            local archived = false
+                            if typeof(writefile) == "function" and typeof(readfile) == "function" then
+                                local ok, result = pcall(function()
+                                    local encoded = game:GetService("HttpService"):JSONEncode(data)
+                                    writefile(archive, encoded)
+                                    return readfile(archive) == encoded
+                                end)
+                                archived = ok and result == true
+                            end
+                            if not archived then
+                                abilityWorkerFinished = true
+                                finalReport.ability = "ABILITY_CHECKPOINT_MISMATCH"
+                                abilityStatus("STOP: gagal mengarsipkan checkpoint pending lama; checkpoint tidak diubah")
+                                pcall(showPopup, "Backup checkpoint gagal.", "ABILITY_CHECKPOINT_MISMATCH")
+                                return false
+                            end
+                            abilityStatus("Checkpoint pending sesi lama diarsipkan; baseline baru dari saldo aktual, bukan hasil rollback; " .. detail)
+                        end
+                        if lucky < MIN_LUCKY_ABILITY_START then
+                            abilityWorkerFinished = true
+                            finalReport.ability = "ABILITY_LOW_LUCKY"
+                            finalReport.lucky = lucky
+                            abilitySave.clear()
+                            abilityStatus("STOP TOTAL: Lucky Ability aktual " .. tostring(lucky) .. " (<=2); tanpa spin/rollback")
+                            pcall(showPopup, "Saldo Lucky Ability: " .. tostring(lucky), "ABILITY_LOW_LUCKY")
+                            return false
+                        end
+                        if hasSecretAbility() ~= false or abilitySave.signature() ~= sig then return false end
+                        local latestNormal, latestLucky = abilityBalances()
+                        if latestNormal ~= normal or latestLucky ~= lucky then return false end
+                        local fresh = {origin=abilitySave.session, style=sig, normal=normal, lucky=lucky,
+                            rollback=false, prepared=false, schema=189}
+                        if not abilitySave.write(fresh) then
+                            abilitySave.notice("Gagal menyimpan checkpoint pengganti; spin ditahan")
+                            return false
+                        end
+                        local saved = abilitySave.read()
+                        if not saved or saved.origin ~= fresh.origin or saved.style ~= sig
+                            or saved.rollback ~= false or saved.prepared ~= false
+                            or saved.normal ~= normal or saved.lucky ~= lucky then
+                            abilityWorkerFinished = true
+                            finalReport.ability = "ABILITY_CHECKPOINT_MISMATCH"
+                            abilityStatus("STOP: checkpoint pengganti gagal diverifikasi; spin ditahan")
+                            pcall(showPopup, "Checkpoint pengganti tidak terbaca sesuai data aktual.", "ABILITY_CHECKPOINT_MISMATCH")
+                            return false
+                        end
+                        abilitySave.allowed = nil
+                        abilitySave.mismatchKey = nil
+                        abilityStatus("Checkpoint lama diperbarui dari inventori aktual; rejoin normal sebelum spin Ability")
+                        return false
+                    end
+                    if type(abilitySave.mismatchKey) == "string" and abilitySave.mismatchKey:sub(1, 6) == "STYLE:" then
+                        abilitySave.mismatchKey = nil
+                    end
+                    -- Jika initialGate hanya meneruskan mismatch yang kini sudah hilang,
+                    -- validasi gate normal pada iterasi berikutnya sebelum spin.
+                    if not abilitySave.allowed then return false end
+                    if data and data.origin ~= abilitySave.session then
+                        if data.rollback then
+                            -- Masih di sesi permintaan rollback: tunggu teleport atau retry
+                            -- setelah gagal/cooldown, bukan dianggap sudah masuk ulang.
+                            if data.rollbackSession == abilitySave.session then
+                                return true
+                            end
+                            -- Jangan mulai siklus baru jika saldo belum benar-benar pulih.
+                            if normal < data.normal or lucky < data.lucky then
+                                -- Tunggu angka yang stabil sebelum membedakan sinkronisasi
+                                -- lambat dari checkpoint lama yang tidak cocok.
+                                local balanceKey = tostring(normal) .. ":" .. tostring(lucky)
+                                    .. ":" .. tostring(data.normal) .. ":" .. tostring(data.lucky)
+                                    .. ":" .. tostring(data.rollbackSession)
+                                local now = os.clock()
+                                if abilitySave.mismatchKey ~= balanceKey then
+                                    abilitySave.mismatchKey = balanceKey
+                                    abilitySave.mismatchSince = now
+                                end
+                                local detail = "Normal=" .. tostring(normal) .. "/" .. tostring(data.normal)
+                                    .. " | Lucky=" .. tostring(lucky) .. "/" .. tostring(data.lucky)
+                                abilitySave.notice("Rollback belum memulihkan saldo Ability; " .. detail
+                                    .. " | schema=" .. tostring(data.schema)
+                                    .. " | stabil=" .. tostring(math.floor(now - abilitySave.mismatchSince)) .. "/12s")
+                                if now - abilitySave.mismatchSince < 12 then return false end
+                                if hasSecretAbility() ~= false or abilitySave.signature() ~= sig then return false end
+                                local checkNormal, checkLucky = abilityBalances()
+                                if checkNormal ~= normal or checkLucky ~= lucky or normal < 0 or lucky < 0 then
+                                    return false
+                                end
+                                if data.schema ~= 189 and lucky >= MIN_LUCKY_ABILITY_START then
+                                    -- Migrasi checkpoint pending dari v1.0.86/87/88 sekali.
+                                    -- Bukan mengklaim saldo telah pulih. Buat baseline baru
+                                    -- dengan saldo yang benar-benar ada, lalu rejoin normal.
+                                    local fresh = {origin=abilitySave.session, style=sig,
+                                        normal=normal, lucky=lucky, rollback=false, prepared=false, schema=189}
+                                    if not abilitySave.write(fresh) then
+                                        abilitySave.notice("Gagal memperbarui checkpoint lama; spin ditahan")
+                                        return false
+                                    end
+                                    abilitySave.allowed = nil
+                                    abilitySave.mismatchKey = nil
+                                    abilityStatus("Checkpoint rollback lama tidak cocok: " .. detail
+                                        .. "; gunakan saldo aktual sebagai baseline baru, rejoin sebelum spin")
+                                    return false
+                                end
+                                if data.schema ~= 189 and lucky < MIN_LUCKY_ABILITY_START then
+                                    -- Saldo awal siklus baru tidak cukup. Tidak spin atau
+                                    -- mencoba rollback yang tidak terverifikasi.
+                                    abilityWorkerFinished = true
+                                    finalReport.ability = "ABILITY_LOW_LUCKY"
+                                    finalReport.lucky = lucky
+                                    abilitySave.clear()
+                                    abilityStatus("STOP TOTAL: saldo aktual Lucky Ability " .. tostring(lucky)
+                                        .. " (<=2); checkpoint lama tidak pulih; " .. detail)
+                                    pcall(showPopup, "Saldo aktual: " .. detail, "ABILITY_LOW_LUCKY")
+                                    return false
+                                end
+                                -- Rollback yang dibuat versi ini benar-benar gagal pulih.
+                                -- Jangan menghabiskan saldo sisa atau mengirim sukses palsu.
+                                abilityWorkerFinished = true
+                                finalReport.ability = "ABILITY_ROLLBACK_FAILED"
+                                finalReport.abilityDetail = detail
+                                abilityStatus("STOP: rollback Ability gagal memulihkan saldo; " .. detail)
+                                pcall(showPopup, detail, "ABILITY_ROLLBACK_FAILED")
+                                return false
+                            end
+                            abilitySave.mismatchKey = nil
+                            data.rollback = false
+                            data.rollbackSession = nil
+                            data.schema = 189
+                            data.prepared = true
+                            if not abilitySave.write(data) then return false end
+                            abilityStatus("Rollback terkonfirmasi; saldo Ability pulih: Normal="
+                                .. tostring(normal) .. " | Lucky=" .. tostring(lucky))
+                        elseif data.prepared ~= true then
+                            -- Baseline disahkan SETELAH rejoin normal, bukan berdasarkan
+                            -- angka sebelum teleport yang mungkin belum tersimpan.
+                            local balanceKey = "SAVE:" .. tostring(normal) .. ":" .. tostring(lucky)
+                                .. ":" .. sig .. ":" .. data.origin
+                            local now = os.clock()
+                            if abilitySave.mismatchKey ~= balanceKey then
+                                abilitySave.mismatchKey = balanceKey
+                                abilitySave.mismatchSince = now
+                            end
+                            if now - abilitySave.mismatchSince < 5 then
+                                abilitySave.notice("Verifikasi saldo setelah rejoin; Normal=" .. tostring(normal)
+                                    .. " | Lucky=" .. tostring(lucky))
+                                return false
+                            end
+                            if hasSecretAbility() ~= false or abilitySave.signature() ~= sig then return false end
+                            local checkNormal, checkLucky = abilityBalances()
+                            if checkNormal ~= normal or checkLucky ~= lucky or normal < 0 or lucky < 0 then
+                                return false
+                            end
+                            if lucky < MIN_LUCKY_ABILITY_START then
+                                abilityWorkerFinished = true
+                                finalReport.ability = "ABILITY_LOW_LUCKY"
+                                finalReport.lucky = lucky
+                                abilitySave.clear()
+                                abilityStatus("STOP TOTAL: Lucky Ability setelah rejoin " .. tostring(lucky) .. " (<=2)")
+                                pcall(showPopup, "Saldo Lucky Ability: " .. tostring(lucky), "ABILITY_LOW_LUCKY")
+                                return false
+                            end
+                            local detail = "Normal=" .. tostring(normal) .. "/" .. tostring(data.normal)
+                                .. " | Lucky=" .. tostring(lucky) .. "/" .. tostring(data.lucky)
+                            data.normal = normal
+                            data.lucky = lucky
+                            data.schema = 189
+                            data.prepared = true
+                            if not abilitySave.write(data) then
+                                abilitySave.notice("Gagal menyimpan baseline terverifikasi; spin ditahan")
+                                return false
+                            end
+                            abilitySave.mismatchKey = nil
+                            abilitySave.allowed = true
+                            abilityStatus("Baseline Ability terverifikasi setelah rejoin: " .. detail
+                                .. "; gunakan saldo aktual untuk siklus ini")
+                        end
+                        return true
+                    end
+                    -- Tidak membuat save baru dengan saldo 0: itu berisiko menyimpan
+                    -- keadaan yang sudah habis sebelum rollback dapat dilakukan.
+                    if normal <= 0 and lucky <= 0 then
+                        abilitySave.notice("Saldo Ability sudah 0 tanpa checkpoint tersimpan; tidak menebak pemulihan")
+                        return false
+                    end
+                    if abilitySave.inFlight or os.clock() - abilitySave.lastAttempt < 15 then return false end
+                    task.wait(0.6)
+                    if hasSecretAbility() ~= false or abilitySave.signature() ~= sig then return false end
+                    normal, lucky = abilityBalances()
+                    if type(normal) ~= "number" or type(lucky) ~= "number" or normal + lucky <= 0 then return false end
+                    if not abilitySave.write({origin=abilitySave.session, style=sig, normal=normal, lucky=lucky, rollback=false, prepared=false, schema=189}) then
+                        abilitySave.notice("Tidak dapat menyimpan checkpoint Ability; spin ditahan")
+                        return false
+                    end
+                    abilitySave.lastAttempt = os.clock()
+                    abilitySave.inFlight = true
+                    abilityStatus("Simpan hasil Style: rejoin normal sebelum spin Ability")
+                    local ok, err = pcall(function() TPA:Teleport(game.PlaceId, playerA) end)
+                    if not ok then
+                        abilitySave.inFlight = false
+                        abilityStatus("Rejoin penyimpanan Ability gagal: " .. tostring(err))
+                    end
+                    return false
+                end
+                function abilitySave.rollback()
+                    if abilitySave.inFlight or os.clock() - abilitySave.lastAttempt < 15 then return end
+                    -- Sama seperti Style: konfirmasi inventori berulang agar Secret
+                    -- pada spin terakhir tidak ikut rollback karena delay sinkron.
+                    for _ = 1, 5 do
+                        task.wait(0.3)
+                        if hasSecretAbility() ~= false then return end
+                        local normal, lucky = abilityBalances()
+                        if type(normal) ~= "number" or type(lucky) ~= "number"
+                            or normal > 0 or lucky > 0 then return end
+                    end
+                    local data = abilitySave.read()
+                    if not data or data.origin == abilitySave.session or data.prepared ~= true
+                        or abilitySave.signature() ~= data.style then
+                        abilitySave.notice("Checkpoint Style belum terverifikasi; rollback Ability ditahan")
+                        return
+                    end
+                    if hasSecretAbility() ~= false then return end
+                    data.rollback = true
+                    data.rollbackSession = abilitySave.session
+                    data.schema = 189
+                    if not abilitySave.write(data) then
+                        abilitySave.notice("Gagal menyimpan status rollback Ability; rollback ditahan")
+                        return
+                    end
+                    abilitySave.lastAttempt = os.clock()
+                    abilitySave.inFlight = true
+                    abilityStatus("Normal + Lucky Ability habis, Secret belum ada: ROLLBACK seperti Style")
+                    local ok, err = pcall(function()
+                        local remote = RSA:WaitForChild("Packages")
+                            :WaitForChild("_Index")
+                            :WaitForChild("sleitnick_knit@1.7.0")
+                            :WaitForChild("knit")
+                            :WaitForChild("Services")
+                            :WaitForChild("SettingsService")
+                            :WaitForChild("RF")
+                            :WaitForChild("UpdateKeybind")
+                        remote:InvokeServer("MouseButton1", true, "Spike\xE2\x80\x8B\x8F")
+                        TPA:TeleportToPlaceInstance(game.PlaceId, game.JobId)
+                    end)
+                    if not ok then
+                        abilitySave.inFlight = false
+                        abilityStatus("Rollback Ability gagal: " .. tostring(err))
+                    end
+                end
+                local function runAbilitySecret()
+                    -- Toggle independen dari SPIN_TWO_STYLES.
+                    if not SPIN_SECRET_ABILITY then return end
+                    if abilityWorkerStarted or abilityWorkerFinished then return end
+                    abilityWorkerStarted = true
+                    task.spawn(function()
+                        local ok, err = pcall(function()
+                            while playerA.Parent and not abilityWorkerFinished do
+                                local owned = hasSecretAbility()
+                                if owned == true then
+                                    abilityWorkerFinished = true
+                                    finalReport.ability = abilityHasRolled and "ABILITY_FOUND" or "ABILITY_ALREADY"
+                                    abilitySave.clear()
+                                    abilityStatus("Minimal 1 Secret terkonfirmasi; tidak spin lagi")
+                                    pcall(showPopup, nil,
+                                        abilityHasRolled and "ABILITY_FOUND" or "ABILITY_ALREADY")
+                                    return
+                                elseif owned == nil then
+                                    if os.clock() - abilityLastReport > 10 then
+                                        abilityLastReport = os.clock()
+                                        abilityStatus("Menunggu inventori / rarity Ability")
+                                    end
+                                    task.wait(1)
+                                elseif not abilitySave.initialGate() then
+                                    task.wait(1)
+                                elseif not abilitySave.ready() or abilitySave.inFlight then
+                                    task.wait(1)
+                                else
+                                    local normalNow, luckyNow = abilityBalances()
+                                    if type(normalNow) ~= "number" or type(luckyNow) ~= "number" then
+                                        task.wait(1)
+                                        continue
+                                    end
+                                    if normalNow <= 0 and luckyNow <= 0 then
+                                        abilitySave.rollback()
+                                        task.wait(1)
+                                        continue
+                                    end
+                                    local slot, active = abilitySafeSlot()
+                                    if slot == "SECRET" then
+                                        abilityWorkerFinished = true
+                                        finalReport.ability = abilityHasRolled and "ABILITY_FOUND" or "ABILITY_ALREADY"
+                                        abilitySave.clear()
+                                        pcall(showPopup, nil,
+                                            abilityHasRolled and "ABILITY_FOUND" or "ABILITY_ALREADY")
+                                        return
+                                    elseif slot == false then
+                                        abilitySave.notice("Tidak ada slot Ability aman; tunggu tanpa menimpa Ultra/Evo")
+                                        pcall(showPopup, nil, "ABILITY_NO_SLOT")
+                                        task.wait(2)
+                                    elseif type(slot) ~= "number" then
+                                        if os.clock() - abilityLastReport > 10 then
+                                            abilityLastReport = os.clock()
+                                            abilityStatus(tostring(active or "Menunggu pemilihan slot Ability"))
+                                        end
+                                        task.wait(1)
+                                    else
+                                        local selected, reason = selectAbilitySlot(slot, active)
+                                        if not selected then
+                                            if os.clock() - abilityLastReport > 10 then
+                                                abilityLastReport = os.clock()
+                                                abilityStatus("Tahan spin: " .. tostring(reason))
+                                            end
+                                            task.wait(1)
+                                        else
+                                            abilityLockedSlot = slot
+                                            -- Tidak pernah spin saat ada Secret dari slot lain.
+                                            if hasSecretAbility() == true then
+                                                abilityWorkerFinished = true
+                                                finalReport.ability = abilityHasRolled and "ABILITY_FOUND" or "ABILITY_ALREADY"
+                                                abilitySave.clear()
+                                                pcall(showPopup, nil,
+                                                    abilityHasRolled and "ABILITY_FOUND" or "ABILITY_ALREADY")
+                                                return
+                                            end
+                                            local normal, lucky = abilityBalances()
+                                            if (abilityA.Spins and type(normal) ~= "number")
+                                                or (abilityA.LuckySpins and type(lucky) ~= "number") then
+                                                task.wait(1)
+                                            elseif (type(normal) ~= "number" and type(lucky) ~= "number") then
+                                                if os.clock() - abilityLastReport > 10 then
+                                                    abilityLastReport = os.clock()
+                                                    abilityStatus("Spins / LuckySpins Ability belum sinkron")
+                                                end
+                                                task.wait(1)
+                                            else
+                                                local useLucky = (type(normal) ~= "number" or normal <= 0)
+                                                local remaining = useLucky and lucky or normal
+                                                if type(remaining) ~= "number" then
+                                                    task.wait(1)
+                                                elseif remaining <= 0 then
+                                                    abilitySave.rollback()
+                                                    task.wait(1)
+                                                else
+                                                    local remote = findAbilityRemote("Roll")
+                                                    if not remote then
+                                                        if os.clock() - abilityLastReport > 10 then
+                                                            abilityLastReport = os.clock()
+                                                            abilityStatus("AbilityService.Roll belum tersedia; tidak menebak remote")
+                                                        end
+                                                        task.wait(1)
+                                                    else
+                                                        local success, result = pcall(remote.InvokeServer, remote, useLucky)
+                                                        if not success or result == false then
+                                                            abilityStatus("Roll ditolak: " .. tostring(result))
+                                                            task.wait(1)
+                                                        else
+                                                            abilityHasRolled = true
+                                                            local confirmed = false
+                                                            local balanceMoved = false
+                                                            for _ = 1, 35 do
+                                                                if hasSecretAbility() == true then
+                                                                    confirmed = true; break
+                                                                end
+                                                                local afterN, afterL = abilityBalances()
+                                                                local after = useLucky and afterL or afterN
+                                                                if type(after) == "number" and after < remaining then
+                                                                    balanceMoved = true; break
+                                                                end
+                                                                task.wait(0.2)
+                                                            end
+                                                            if confirmed then
+                                                                abilityWorkerFinished = true
+                                                                finalReport.ability = abilityHasRolled and "ABILITY_FOUND" or "ABILITY_ALREADY"
+                                                                abilitySave.clear()
+                                                                abilityStatus("Ability Secret berhasil terkonfirmasi di inventori")
+                                                                pcall(showPopup, nil, "ABILITY_FOUND")
+                                                                return
+                                                            end
+                                                            if not balanceMoved then
+                                                                abilityStatus("Saldo belum berubah; tahan spin berikutnya")
+                                                                task.wait(2)
+                                                            else
+                                                                abilityStatus("Spin selesai, belum Secret; lanjut slot " .. tostring(slot))
+                                                                task.wait(0.55)
+                                                            end
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end)
+                        if not ok then
+                            abilityStatus("ERROR worker: " .. tostring(err))
+                        end
+                        abilityWorkerStarted = false
+                    end)
+                end
+                -- Dipakai dari worker Style 1 yang berada pada scope berbeda.
+                env["__VL_ABILITY_START_AFTER_STYLE_" .. tostring(playerA.UserId)
+                    .. __vlConfigSuffix()] = runAbilitySecret
+                if SPIN_SECRET_ABILITY then
+                task.spawn(function()
+                    -- Catat Secret sejak awal, tampilkan hasil setelah Style selesai.
+                    while playerA.Parent and not abilityWorkerFinished do
+                        local owned = hasSecretAbility()
+                        if owned == true then
+                            abilityWorkerFinished = true
+                            finalReport.ability = abilityHasRolled and "ABILITY_FOUND" or "ABILITY_ALREADY"
+                            abilitySave.clear()
+                            abilityStatus("Secret sudah ada sejak awal, lewati pencarian Ability")
+                            pcall(showPopup, nil, "ABILITY_ALREADY")
+                            return
+                        elseif owned == false then
+                            return -- Belum ada; tunggu Style selesai sebelum spin.
+                        end
+                        task.wait(1)
+                    end
+                end)
+                end -- SPIN_SECRET_ABILITY: tidak membuat monitor Ability ketika false
 
                 local function readStage()
                     local raw
@@ -867,50 +1756,7 @@ do
                     pcall(function() TPA:SetTeleportSetting(SAVE_KEY, "") end)
                 end
 
-                local rollbackInvoked = false
-                local function rollbackAbilityOnce()
-                    if rollbackInvoked then return end
-                    if hasFirstTarget() ~= true then return end
-                    local owned = hasSecretAbility()
-                    if owned == true then return end
-                    if owned == nil then
-                        warn("[ABILITY ADD-ON] Inventory Ability belum siap; rollback tidak dijalankan.")
-                        return
-                    end
-                    for _ = 1, 5 do
-                        task.wait(0.3)
-                        owned = hasSecretAbility()
-                        if owned == true then return end
-                        if owned == nil then
-                            warn("[ABILITY ADD-ON] Data Ability hilang saat pemeriksaan akhir.")
-                            return
-                        end
-                    end
-                    if hasFirstTarget() ~= true then return end
-                    owned = hasSecretAbility()
-                    if owned == true then return end
-                    if owned ~= false then return end
-                    rollbackInvoked = true
-                    local ok, err = pcall(function()
-                        local remote = RSA:WaitForChild("Packages")
-                            :WaitForChild("_Index")
-                            :WaitForChild("sleitnick_knit@1.7.0")
-                            :WaitForChild("knit")
-                            :WaitForChild("Services")
-                            :WaitForChild("SettingsService")
-                            :WaitForChild("RF")
-                            :WaitForChild("UpdateKeybind")
-                        remote:InvokeServer("MouseButton1", true, "Spike\xE2\x80\x8B\x8F")
-                        TPA:TeleportToPlaceInstance(game.PlaceId, game.JobId)
-                    end)
-                    if not ok then
-                        warn("[ABILITY ADD-ON] Rollback gagal: " .. tostring(err))
-                        playerA:Kick("Rollback gagal")
-                    end
-                end
-
-                -- (Fungsi AutoSpin Ability lama dipertahankan agar struktur sama;
-                -- versi ini tidak memanggilnya.)
+                -- Rollback Ability ditangani oleh abilitySave.rollback() di worker aktif.
                 local lastSaveRejoinAttempt = -100
                 local saveRejoinInProgress = false
                 pcall(function()
@@ -966,8 +1812,8 @@ do
                     end
                     return nil
                 end
-                local function hasSanju()
-                    local slots = readSignal(teamA.Styles)
+                hasSanju = function()
+                    local slots = readSignal(teamA and teamA.Styles)
                     if type(slots) ~= "table" then return nil end
                     for _, id in pairs(slots) do
                         if __vlIsSecond(getStyleName(id)) then return true end
@@ -1247,7 +2093,7 @@ do
                         or base:find("rintaro", 1, true) ~= nil
                 end
 
-                -- Urutan prioritas fase kedua: Common > aman > Kisuki (DisplayName).
+                -- Urutan prioritas fase kedua: Common > aman > Sanju / Kisuki (DisplayName).
                 -- Style 1 dan Style 2 tetap dilindungi selama mencari Style 2.
                 local commonNames = {hinto=true, hakochi=true, sagumi=true,
                     tonkura=true, kishoti=true, yachikusai=true}
@@ -1256,19 +2102,18 @@ do
                         return nil, "slot belum siap"
                     end
                     local def = styleDef(id)
-                    local dn = def and lower(def.DisplayName) or ""
+                    local dn = def and __vlNormalizeStyleName(def.DisplayName) or ""
                     local base = lower(id)
-                    -- Target Yogan/Sanju dan Mamori mutlak dilindungi.
+                    -- Target Style 1, Style 2 dan Mamori mutlak dilindungi.
                     if base:find("mamori", 1, true) or dn == "mamori"
                         or __vlIsFirst(dn) or __vlIsSecond(dn)
-                        or __vlIsFirst(base) or __vlIsSecond(base)
-                        or base:find("rintaro", 1, true) then
+                        or __vlIsFirst(base) or __vlIsSecond(base) then
                         return nil, "target dilindungi"
                     end
-                    -- Kisuki dikenali dari DisplayName game, BUKAN ID internal.
-                    -- Dilakukan sebelum rarity Secret agar boleh menjadi fallback.
-                    if dn == "kisuki" then
-                        return 6, "fallback terakhir (DisplayName Kisuki)"
+                    -- Sanju dan Kisuki setara; identifikasi dari DisplayName, bukan ID internal.
+                    -- Pengecualian sesudah perlindungan target, sebelum rarity Secret.
+                    if dn == "sanju" or dn == "kisuki" then
+                        return 6, "fallback terakhir (DisplayName " .. def.DisplayName .. ")"
                     end
                     if commonNames[base] or commonNames[dn] then return 1, "Common" end
                     if knownProtected[base] or knownProtected[dn] then
@@ -1550,6 +2395,10 @@ do
                     if not ok then warn("[TWINS] Rejoin Pity ditolak: " .. tostring(err)) end
                 end
                 local function readyAfterSanjuPityRejoin()
+                    if __vlSkipPity(SECOND_STYLE_NAME) then
+                        twinsStatus("[AvoidPity] Fase 2 tanpa Pity: " .. SECOND_STYLE_NAME)
+                        return true
+                    end
                     local pending = pityPending()
                     local chosen = preferredSanju()
                     if chosen == nil then
@@ -1642,7 +2491,7 @@ do
                         owned = hasSanju()
                         if owned ~= false then return false end
                     end
-                    if preferredSanju() ~= true then
+                    if not __vlSkipPity(SECOND_STYLE_NAME) and preferredSanju() ~= true then
                         twinsStatus("Pity belum sesuai target " .. SECOND_STYLE_NAME .. ": rollback ditunda")
                         return false
                     end
@@ -1723,9 +2572,11 @@ do
                     publishHistory("STYLE", SECOND_STYLE_NAME, true)
                     twinsBudget.resetAfterSuccess()
                     finishToZero()
+                    recordFinalResult(true)
                     twinsFinished = true
-                    -- v1.0.68: popup hanya bila Yogan + Sanju sudah dimiliki.
+                    -- Hasil ditahan hingga Ability selesai.
                     pcall(showPopup)
+                    runAbilitySecret()
                 end
 
                 -- Tidak ada slot aman: selesai dengan Yogan saja, TANPA spin,
@@ -1738,11 +2589,15 @@ do
                     if available ~= false then return false end
                     twinsFinished = true
                     finishToZero()
-                    twinsStatus("STOP " .. SECOND_STYLE_NAME .. ": tidak ada slot aman. " .. tostring(detail or reason))
+                    twinsStatus("STOP " .. SECOND_STYLE_NAME .. ": tidak ada slot aman. Hasil akhir " .. FIRST_STYLE_NAME .. " saja. "
+                        .. tostring(detail or reason))
+                    recordFinalResult(false, "NO_SLOT_SANJU")
+                    pcall(showPopup, tostring(detail or reason or ""), "NO_SLOT_STYLE2")
+                    runAbilitySecret()
                     return true
                 end
 
-                -- Prioritaskan aturan NO SLOT dibanding rollback.
+                -- Prioritaskan aturan NO SLOT dibanding rollback
                 -- apabila roll terakhir membuat semua slot terlindungi.
                 local function twinsRollbackOrNoSlot(reason)
                     if hasSanju() == true then
@@ -1770,7 +2625,7 @@ do
                         rollRF = rollRF or findStyleRemote("Roll")
                         selectRF = selectRF or findStyleRemote("SelectSlot")
                         -- v1.0.52: bila semua slot Yogan terlindungi, final
-                        -- STOP tidak perlu menunggu remote SelectSlot.
+                        -- hasil akhir tidak perlu menunggu remote SelectSlot.
                         -- Bila masih ada slot aman, syarat remote tetap seperti semula.
                         if ctrl and selectRF then break end
                         if ctrl then
@@ -1828,7 +2683,9 @@ do
                                 finishToZero()
                                 twinsStatus("Lucky AWAL GAME INI " .. tostring(luckyAtStart)
                                     .. " (<=3): STOP tanpa spin")
+                                recordFinalResult(false, "LOW_LUCKY_SANJU")
                                 twinsFinished = true
+                                runAbilitySecret()
                                 return
                             end
                             if not commitToZero(luckyAtStart) then return end
@@ -1965,7 +2822,7 @@ do
                                         twinsStatus("Slot belum aman (" .. slotFails .. "/10): " .. tostring(why))
                                         if slotFails >= 10 then return end
                                         task.wait(1)
-                                    elseif preferredSanju() ~= true then
+                                    elseif not __vlSkipPity(SECOND_STYLE_NAME) and preferredSanju() ~= true then
                                         twinsStatus("STOP: Pity bukan target " .. SECOND_STYLE_NAME)
                                         twinsStarted = false
                                         return
@@ -2024,7 +2881,9 @@ do
                 end
                 local function runTwinsWithRecovery()
                     task.spawn(function()
+                        finalReport.styleWorkerActive = true
                         local ok, err = pcall(runTwinsSpin)
+                        finalReport.styleWorkerActive = false
                         if not ok then
                             twinsStatus("ERROR worker: " .. tostring(err))
                             warn("[TWINS] Worker error: " .. tostring(err))
@@ -2038,24 +2897,53 @@ do
                 end
 
                 if game.PlaceId == 86789627188240 then return end
-                -- v1.0.68: popup muncul sekali per sesi saat akun memiliki
-                -- Yogan + Sanju (juga setelah rejoin).
-                task.spawn(function()
-                    -- Mode satu style tidak memeriksa target fase kedua.
-                    if not SPIN_TWO_STYLES then return end
-                    while playerA.Parent do
-                        local okTwins, twinsOwned = pcall(hasSanju)
-                        if okTwins and twinsOwned == true and hasFirstTarget() == true then
-                            pcall(showPopup)
-                            return
-                        end
-                        task.wait(1)
+                -- Popup akhir memakai status lokal.
+                local function flushFinalPopups()
+                    if finalReport.popupsQueued or not playerA.Parent then return end
+                    local reason = finalReport.styleReason
+                    if not reason or finalReport.styleWorkerActive or twinsRollbackInFlight
+                        or saveRejoinInProgress or abilitySave.inFlight or abilityWorkerStarted then return end
+                    if SPIN_SECRET_ABILITY and (not abilityWorkerFinished or not finalReport.ability) then return end
+
+                    local styleKind
+                    if reason == "NO_SLOT_FIRST_THE_TWINS" then
+                        if twinsLaunched or env[noSlotFirstOkazuKey] ~= true or hasFirstTarget() ~= false then return end
+                        styleKind = "NO_SLOT_STYLE1"
+                    elseif not twinsFinished then
+                        return
+                    elseif reason == "NO_SLOT_SANJU" then
+                        styleKind = "NO_SLOT_STYLE2"
+                    elseif reason == "LOW_LUCKY_SANJU" then
+                        styleKind = "LOW_LUCKY_STYLE2"
+                    elseif reason == "SINGLE_STYLE_DONE" or reason == "FINAL" then
+                        styleKind = "STYLES_COMPLETE"
+                    else
+                        return
                     end
-                end)
+                    if not popupSeen[styleKind] then
+                        renderFinalPopup(popupDetails[styleKind], styleKind)
+                    end
+                    if not popupSeen[styleKind] then return end
+                    if SPIN_SECRET_ABILITY then
+                        local kind = finalReport.ability
+                        if not popupSeen[kind] then renderFinalPopup(popupDetails[kind], kind) end
+                        if not popupSeen[kind] then return end
+                    end
+                    finalReport.popupsQueued = true
+                end
                 local initialFirstTarget = nil
                 local secretAbilityMonitorStarted = false
                 local lastGateText, lastGateAt = nil, -100
                 while playerA.Parent do
+                    if not finalReport.popupsQueued then
+                        local ok, err = pcall(flushFinalPopups)
+                        if not ok then warn("[FINAL POPUP] " .. tostring(err)) end
+                    end
+                    if env[noSlotFirstOkazuKey] == true and hasFirstTarget() == false then
+                        recordFinalResult(false, "NO_SLOT_FIRST_THE_TWINS")
+                        pcall(showPopup, nil, "NO_SLOT_STYLE1")
+                        runAbilitySecret()
+                    end
                     local mamori = hasFirstTarget()
                     if not twinsLaunched and not twinsFinished then
                         local stage = readStage()
@@ -2107,6 +2995,8 @@ do
                                         twinsStatus("MODE SATU STYLE: " .. FIRST_STYLE_NAME
                                             .. " terkonfirmasi; Style 2 dinonaktifkan. SELESAI")
                                         pcall(showPopup, FIRST_STYLE_NAME)
+                                        recordFinalResult(false, "SINGLE_STYLE_DONE")
+                                        runAbilitySecret()
                                     end
                                 elseif not twinsLaunched and not twinsFinished then
                                     -- Mode dua style: alur asli v1.0.78 tidak diubah.
@@ -2122,7 +3012,7 @@ do
             if okMain then break end
             startupFailures += 1
             if not okMain then
-                warn("[STYLE v1.0.86-ANY-TEAM-BOOT-FIX] Percobaan "
+                warn("[STYLE v1.0.91-ABILITY-PENDING-CHECKPOINT-FIX] Percobaan "
                     .. tostring(startupFailures) .. "/12: " .. tostring(errMain))
                 pcall(function()
                     local plr = game:GetService("Players").LocalPlayer
@@ -2134,14 +3024,14 @@ do
                 if startupFailures < 12 then
                     task.wait(math.min(2 * startupFailures, 12))
                 else
-                    warn("[TWINS v1.0.86-ANY-TEAM-BOOT-FIX] Inisialisasi gagal 12x; buka log atau jalankan manual")
+                    warn("[TWINS v1.0.91-ABILITY-PENDING-CHECKPOINT-FIX] Inisialisasi gagal 12x; buka log atau jalankan manual")
                     env[RUN_KEY] = nil
                 end
             end
             end
         end)
     else
-        warn("[TWINS v1.0.86-ANY-TEAM-BOOT-FIX] Add-on sudah aktif di server yang sama; jalankan satu salinan saja.")
+        warn("[TWINS v1.0.91-ABILITY-PENDING-CHECKPOINT-FIX] Add-on sudah aktif di server yang sama; jalankan satu salinan saja.")
     end
 end
 
@@ -2471,6 +3361,7 @@ local function __xynIsCurrentRun()
     return __env.main == true
         and __env.__xynSuperRunVersion == __runVersion
 end
+-- Tidak ada daftar akun; tim ditentukan dari pemain yang hadir.
 local UIS = game:GetService("UserInputService")
 local RunService = game:GetService("RunService")
 local Players = game:GetService("Players")
@@ -2577,447 +3468,180 @@ local playerGui = player:FindFirstChild("PlayerGui")
 -- Ini mencegah worker Team/Serve berjalan bersamaan dengan Coach tutorial.
 -- =====================================================
 
-local function tutorialVisible(obj)
-    if not obj or not obj:IsA("GuiObject") or not obj.Visible then
-        return false
-    end
-
-    local node = obj.Parent
-    while node and node ~= playerGui do
-        if node:IsA("GuiObject") and not node.Visible then
-            return false
-        end
-        if node:IsA("ScreenGui") and not node.Enabled then
-            return false
-        end
-        node = node.Parent
-    end
-
-    return true
+-- Skip Tutorial V3. Gunakan siklus hidup skrip utama.
+local tutorialStillActive, runAutoSkipTutorialGate
+do
+local gui = playerGui
+local service = game:GetService("GuiService")
+local function child(p, name)
+    if p then return p:FindFirstChild(name) end
 end
 
-local function tutorialActivate(button)
-    if not button or not button:IsA("GuiButton") then return false end
-    local activated = false
-    if typeof(getconnections) == "function" then
-        for _, signalName in ipairs({"Activated", "MouseButton1Click"}) do
-            local okSignal, signal = pcall(function() return button[signalName] end)
-            if okSignal and signal then
-                local okConnections, connections = pcall(getconnections, signal)
-                if okConnections and type(connections) == "table" then
-                    for _, connection in ipairs(connections) do
-                        local okFire = pcall(function()
-                            if type(connection.Fire) == "function" then
-                                connection:Fire()
-                            elseif type(connection.Function) == "function" then
-                                connection.Function()
-                            else
-                                error("connection tidak mendukung Fire/Function")
-                            end
-                        end)
-                        if okFire then activated = true end
-                    end
-                end
-            end
-        end
+local function shown(o)
+    if not o or not o:IsA("GuiObject") then return false end
+    while o and o ~= gui do
+        if o:IsA("GuiObject") and not o.Visible then return false end
+        if o:IsA("ScreenGui") and not o.Enabled then return false end
+        o = o.Parent
     end
-    if not activated and typeof(firesignal) == "function" then
-        for _, signalName in ipairs({"Activated", "MouseButton1Click"}) do
-            local okSignal, signal = pcall(function() return button[signalName] end)
-            if okSignal and signal and pcall(firesignal, signal) then
-                activated = true
-            end
-        end
-    end
-    return activated
+    return o == gui
 end
 
--- Hanya dipakai oleh tutorial; tiap percobaan gagal mengulang klik tengah.
-local function clickTutorialCenter()
-    local camera = workspace.CurrentCamera
-    if not camera then return false end
-    local size = camera.ViewportSize
-    if size.X <= 0 or size.Y <= 0 then return false end
+local function reads(o, expected)
+    if not shown(o) or not (o:IsA("TextLabel") or o:IsA("TextButton")) then return false end
+    return o.ContentText:upper():gsub("%s+", " "):match("^%s*(.-)%s*$") == expected
+end
+
+local function choose()
+    if not gui or not gui.Parent then
+        gui = player:FindFirstChild("PlayerGui")
+        playerGui = gui
+    end
+    local ui = child(gui, "Interface")
+    local bg = child(child(child(ui, "Persistent"), "Prompt"), "Background")
+    local content = child(bg, "Content")
+    local keep, skip = child(content, "Option2"), child(content, "Option1")
+    if reads(child(keep, "Text"), "KEEP PLAYING") then
+        if reads(child(bg, "Title"), "SKIP TUTORIAL") and skip and skip:IsA("GuiButton")
+            and reads(child(skip, "Text"), "SKIP") then
+            return skip, "SKIP"
+        end
+        return nil, "KEEP PLAYING terlihat, menunggu SKIP dan judul"
+    end
+    local main = child(child(ui, "Game"), "TutorialSkipBtn")
+    if shown(main) and main:IsA("GuiButton") then return main, "SKIP TUTORIAL" end
+    return nil, "Menunggu TutorialSkipBtn"
+end
+
+local function current(btn)
+    return __xynIsCurrentRun() and choose() == btn
+end
+
+-- Satu event lokal per percobaan, lalu amati perubahan popup.
+local function event(btn, name)
+    if not current(btn) then return "target berubah" end
+    local signal = btn[name]
+    if type(firesignal) == "function" then
+        local ok = pcall(firesignal, signal)
+        if ok then return "event dikirim" end
+    end
+    if type(getconnections) ~= "function" then return "event lokal tidak tersedia" end
+    local count = 0
+    for _, c in ipairs(getconnections(signal)) do
+        if not current(btn) then break end
+        local ok = pcall(function()
+            if c.Enabled == false then return end
+            if type(c.Fire) == "function" then c:Fire()
+            elseif type(c.Function) == "function" then c.Function()
+            else return end
+            count = count + 1
+        end)
+    end
+    return "handler dipanggil: "..count
+end
+
+local function mouse(btn)
     local vim = game:GetService("VirtualInputManager")
-    return pcall(function()
-        local x, y = size.X / 2, size.Y / 2
-        vim:SendMouseButtonEvent(x, y, 0, true, game, 0)
-        task.wait(0.10)
-        vim:SendMouseButtonEvent(x, y, 0, false, game, 0)
-    end)
-end
-
--- Fallback klik fisik pada tombol jika event executor tidak tersedia.
-local function pressTutorialButton(button)
-    if not button or not button:IsA("GuiButton") or not tutorialVisible(button) then
-        return false
-    end
-    -- Klik fisik lebih dahulu agar handler input Roblox (termasuk MouseButton1Down)
-    -- menerima event; direct signal hanya fallback.
-    local pos, size = button.AbsolutePosition, button.AbsoluteSize
-    local clickOK = false
-    if size.X > 0 and size.Y > 0 then
-        local okVim, vim = pcall(function() return game:GetService("VirtualInputManager") end)
-        if okVim and vim then
-            clickOK = pcall(function()
-                local x, y = pos.X + size.X / 2, pos.Y + size.Y / 2
-                vim:SendMouseMoveEvent(x, y, game)
-                task.wait(0.06)
-                vim:SendMouseButtonEvent(x, y, 0, true, game, 0)
-                task.wait(0.12)
-                vim:SendMouseButtonEvent(x, y, 0, false, game, 0)
-            end)
+    local function center()
+        local camera = workspace.CurrentCamera
+        local size, pos = btn.AbsoluteSize, btn.AbsolutePosition
+        if not camera or size.X < 2 or size.Y < 2 then return end
+        local offset = service:GetGuiInset()
+        local root = child(child(gui, "Interface"), "Persistent")
+        if root and root.AbsolutePosition.Y < 0 then
+            offset = Vector2.new(offset.X, -root.AbsolutePosition.Y)
+        end
+        local x = math.floor(pos.X + size.X/2 + offset.X)
+        local y = math.floor(pos.Y + size.Y/2 + offset.Y)
+        if x>=0 and y>=0 and x<camera.ViewportSize.X and y<camera.ViewportSize.Y then
+            return x,y
         end
     end
-    if clickOK then return true end
-    return tutorialActivate(button)
+    local x,y = center()
+    if not x then return "posisi di luar layar" end
+    vim:SendMouseMoveEvent(x,y,game)
+    task.wait(0.08)
+    if not current(btn) then return "target berubah" end
+    x,y = center()
+    if not x then return "posisi berubah" end
+    vim:SendMouseButtonEvent(x,y,0,true,game,0)
+    task.wait(0.08)
+    vim:SendMouseButtonEvent(x,y,0,false,game,0)
+    return "input dikirim di "..x..", "..y
 end
 
-local function tutorialGameGui()
-    if not playerGui or not playerGui.Parent then
-        playerGui = player:FindFirstChild("PlayerGui")
-    end
+local methods = {
+    {"Mouse", mouse},
+    {"Activated", function(b) return event(b,"Activated") end},
+    {"MouseButton1Click", function(b) return event(b,"MouseButton1Click") end}
+}
 
-    local interface = playerGui and playerGui:FindFirstChild("Interface")
-    return interface and interface:FindFirstChild("Game") or nil
+local function tutorialMode()
+    return string.lower(tostring(RS:GetAttribute("Gamemode") or "")) == "tutorial"
+        or string.lower(tostring(RS:GetAttribute("GamemodeId") or "")) == "tutorial"
 end
 
-local function tutorialMainSkip()
-    local gameGui = tutorialGameGui()
-    if not gameGui then return nil end
-
-    -- Prioritaskan path asli. Pencarian rekursif hanya cadangan jika UI dipindahkan.
-    local mainButton = gameGui:FindFirstChild("TutorialSkipBtn", true)
-    local coachButton = gameGui:FindFirstChild("SkipTutorial", true)
-    if tutorialVisible(mainButton) and mainButton:IsA("GuiButton") then return mainButton end
-    if tutorialVisible(coachButton) and coachButton:IsA("GuiButton") then return coachButton end
-    return nil
+local waiting = "Menunggu TutorialSkipBtn"
+tutorialStillActive = function()
+    local target, state = choose()
+    return target ~= nil or state ~= waiting or tutorialMode()
 end
 
-local function tutorialPromptOptions()
-    if not playerGui or not playerGui.Parent then
-        playerGui = player:FindFirstChild("PlayerGui")
-    end
-
-    local interface = playerGui and playerGui:FindFirstChild("Interface")
-    local persistent = interface and interface:FindFirstChild("Persistent")
-    local prompt = persistent and persistent:FindFirstChild("Prompt")
-
-    -- Jika struktur Prompt berubah, temukan popup dari kalimat konfirmasi yang
-    -- terlihat, bukan mengasumsikan Option1/Option2 selalu tombol SKIP.
-    local function labelText(node)
-        if not (node:IsA("TextLabel") or node:IsA("TextButton")) then return nil end
-        return tostring(node.Text or ""):gsub("<[^>]+>", "")
-            :gsub("%s+", " "):lower()
-    end
-    local function isThisConfirm(root)
-        if not root or not tutorialVisible(root) then return false end
-        for _, desc in ipairs(root:GetDescendants()) do
-            local value = labelText(desc)
-            if value and value:find("head straight", 1, true)
-                and value:find("real match", 1, true) and tutorialVisible(desc) then
-                return true
-            end
-        end
-        return false
-    end
-
-    if not isThisConfirm(prompt) and playerGui then
-        for _, node in ipairs(playerGui:GetDescendants()) do
-            local value = labelText(node)
-            if value and value:find("head straight", 1, true)
-                and value:find("real match", 1, true) and tutorialVisible(node) then
-                local ancestor = node.Parent
-                while ancestor and ancestor ~= playerGui do
-                    if isThisConfirm(ancestor) then
-                        local hasSkip, hasKeep = false, false
-                        for _, item in ipairs(ancestor:GetDescendants()) do
-                            local label = labelText(item)
-                            if label and tutorialVisible(item) then
-                                local clean = label:match("^%s*(.-)%s*$")
-                                if clean == "skip" then hasSkip = true end
-                                if clean == "keep playing" then hasKeep = true end
-                            end
-                        end
-                        if hasSkip and hasKeep then
-                            prompt = ancestor
-                            break
-                        end
-                    end
-                    ancestor = ancestor.Parent
-                end
-                if prompt and isThisConfirm(prompt) then break end
-            end
-        end
-    end
-
-    -- Jangan keliru dengan Prompt generik ketika belum menampilkan
-    -- konfirmasi Skip Tutorial.
-    if prompt and not isThisConfirm(prompt) then
-        local skipText, keepText = false, false
-        for _, desc in ipairs(prompt:GetDescendants()) do
-            local label = labelText(desc)
-            if label and tutorialVisible(desc) then
-                local clean = label:match("^%s*(.-)%s*$")
-                if clean == "skip" then skipText = true end
-                if clean == "keep playing" then keepText = true end
-            end
-        end
-        if not (skipText and keepText) then prompt = nil end
-    end
-
-    local bgFrame = prompt and prompt:FindFirstChild("BGFrame")
-    local container = bgFrame and bgFrame:FindFirstChild("Container")
-    return container and container:FindFirstChild("Option1") or nil,
-        container and container:FindFirstChild("Option2") or nil,
-        prompt
-end
-
--- Konfirmasi tutorial adalah popup tersendiri: tombol SKIP di kiri,
--- bukan KEEP PLAYING. Kenali melalui teks yang benar-benar terlihat.
-local function tutorialSkipConfirmTarget(prompt, option1, option2)
-    if not prompt or not tutorialVisible(prompt) then return nil end
-
-    local function isSkipLabel(item)
-        if not (item:IsA("TextLabel") or item:IsA("TextButton")) then return false end
-        local value = tostring(item.Text or "")
-            :gsub("<[^>]+>", "")
-            :gsub("%s+", " ")
-            :match("^%s*(.-)%s*$"):lower()
-        return value == "skip"
-    end
-
-    -- Cari dari Option1/Option2 dahulu; posisi opsi tidak diasumsikan.
-    local regions = {}
-    if option1 then regions[#regions + 1] = option1 end
-    if option2 then regions[#regions + 1] = option2 end
-    regions[#regions + 1] = prompt
-    for _, region in ipairs(regions) do
-        if region then
-            local nodes = {region}
-            for _, node in ipairs(region:GetDescendants()) do
-                nodes[#nodes + 1] = node
-            end
-            for _, node in ipairs(nodes) do
-                if isSkipLabel(node) and tutorialVisible(node) then
-                    local ancestor = node
-                    while ancestor and ancestor ~= prompt do
-                        if ancestor:IsA("GuiButton") and tutorialVisible(ancestor) then
-                            return ancestor
-                        end
-                        ancestor = ancestor.Parent
-                    end
-                    -- Teks SKIP di dalam Frame (bukan GuiButton): klik koordinat teks.
-                    return node
-                end
-            end
-        end
-    end
-    return nil
-end
-
-local function pressTutorialConfirmTarget(target)
-    if not target or not tutorialVisible(target) then return false end
-    if target:IsA("GuiButton") then return pressTutorialButton(target) end
-    if not target:IsA("GuiObject") then return false end
-
-    local pos, size = target.AbsolutePosition, target.AbsoluteSize
-    if size.X <= 0 or size.Y <= 0 then return false end
-    local okVim, vim = pcall(function() return game:GetService("VirtualInputManager") end)
-    if not okVim or not vim then return false end
-    return pcall(function()
-        local x, y = pos.X + size.X / 2, pos.Y + size.Y / 2
-        vim:SendMouseMoveEvent(x, y, game)
-        task.wait(0.06)
-        vim:SendMouseButtonEvent(x, y, 0, true, game, 0)
-        task.wait(0.12)
-        vim:SendMouseButtonEvent(x, y, 0, false, game, 0)
-    end)
-end
-
-local function tutorialModeDetected()
-    local gamemode = string.lower(tostring(RS:GetAttribute("Gamemode") or ""))
-    local gamemodeId = string.lower(tostring(RS:GetAttribute("GamemodeId") or ""))
-
-    if gamemode == "tutorial" or gamemodeId == "tutorial" then
-        return true
-    end
-
-    local gameGui = tutorialGameGui()
-    if not gameGui then
-        return false
-    end
-
-    local tutorialFrame = gameGui:FindFirstChild("Tutorial")
-    local tutorialPrompt = gameGui:FindFirstChild("TutorialPrompt")
-
-    return tutorialVisible(tutorialFrame)
-        or tutorialVisible(tutorialPrompt)
-        or tutorialMainSkip() ~= nil
-end
-
-local function tutorialStillActive()
-    local gamemode = string.lower(tostring(RS:GetAttribute("Gamemode") or ""))
-    local gamemodeId = string.lower(tostring(RS:GetAttribute("GamemodeId") or ""))
-
-    return gamemode == "tutorial"
-        or gamemodeId == "tutorial"
-        or tutorialMainSkip() ~= nil
-end
-
-local function waitForStableTutorialSkip(timeoutSeconds)
-    local deadline = os.clock() + timeoutSeconds
-    local stableSince = nil
-    local lastButton = nil
-
-    while __xynIsCurrentRun() and os.clock() < deadline do
-        local button = tutorialMainSkip()
-
-        if button then
-            if button ~= lastButton then
-                lastButton = button
-                stableSince = os.clock()
-            elseif stableSince and os.clock() - stableSince >= 0.45 then
-                return button
-            end
-        else
-            lastButton = nil
-            stableSince = nil
-        end
-
-        task.wait(0.10)
-    end
-
-    return nil
-end
-
-local function waitForTutorialPrompt(timeoutSeconds)
-    local deadline = os.clock() + timeoutSeconds
-
-    while __xynIsCurrentRun() and os.clock() < deadline do
-        local option1, option2, prompt = tutorialPromptOptions()
-
-        if prompt and tutorialVisible(prompt) then
-            return option1, option2, prompt
-        end
-
-        task.wait(0.05)
-    end
-
-    return nil, nil, nil
-end
-
-local function waitForTutorialEnd(timeoutSeconds)
-    local deadline = os.clock() + timeoutSeconds
-    local clearedAt = nil
-
-    while __xynIsCurrentRun() and os.clock() < deadline do
-        if not tutorialStillActive() then
-            clearedAt = clearedAt or os.clock()
-            -- Jangan anggap sukses jika tombol/GUI hilang sesaat saat transisi.
-            if os.clock() - clearedAt >= 0.7 then
-                return true
-            end
-        else
-            clearedAt = nil
-        end
-        task.wait(0.12)
-    end
-
-    return false
-end
-
--- Jika popup "Head straight to a real match?" sudah tampil,
--- langsung tekan SKIP, jangan mengklik tutorial utama / KEEP PLAYING lagi.
-local function tutorialConfirmSkipIfShown()
-    local option1, option2, prompt = tutorialPromptOptions()
-    if not prompt or not tutorialVisible(prompt) then return false, false end
-    local target = tutorialSkipConfirmTarget(prompt, option1, option2)
-    if not target then
-        warn("[TUTORIAL CONFIRM] Popup terlihat, tetapi teks SKIP belum ditemukan; "
-            .. "Option1=" .. tostring(option1 ~= nil)
-            .. " | Option2=" .. tostring(option2 ~= nil))
-        return true, false
-    end
-
-    local sent = pressTutorialConfirmTarget(target)
-    warn("[TUTORIAL CONFIRM] SKIP target=" .. target:GetFullName()
-        .. " | inputSent=" .. tostring(sent))
-    if sent and waitForTutorialEnd(3) then
-        warn("[TUTORIAL CONFIRM] Tutorial selesai")
-        return true, true
-    end
-    -- Event input bisa terkirim tanpa benar-benar mengaktifkan handler.
-    -- Fallback hanya tombol SKIP yang telah diidentifikasi, bukan KEEP PLAYING.
-    if target:IsA("GuiButton") then
-        local fallback = tutorialActivate(target)
-        warn("[TUTORIAL CONFIRM] SKIP fallbackEvent=" .. tostring(fallback))
-        if fallback and waitForTutorialEnd(2) then
-            warn("[TUTORIAL CONFIRM] Tutorial selesai via fallback")
-            return true, true
-        end
-    end
-    return true, false
-end
-
-local function runAutoSkipTutorialGate()
+runAutoSkipTutorialGate = function()
     task.wait(0.5)
-    local showing, cleared = tutorialConfirmSkipIfShown()
-    if cleared then return true, true end
-    if not showing then clickTutorialCenter() end
-
-    local detectDeadline = os.clock() + 4
-    while __xynIsCurrentRun() and os.clock() < detectDeadline do
-        if tutorialModeDetected() then break end
-        task.wait(0.12)
-    end
-    if not __xynIsCurrentRun() then return true, false end
-    if not tutorialModeDetected() and not showing then return false, true end
-
-    local attempts = 0
+    local deadline = os.clock() + 4
+    local detected = false
+    local previous, attempt, finalSent, gone, lastWait
+    local function log(msg) warn("[SKIP V3] "..msg) end
     while __xynIsCurrentRun() do
-        if waitForTutorialEnd(1.0) then return true, true end
-        attempts += 1
-
-        -- Prioritas: konfirmasi SKIP bila popup sudah ada.
-        showing, cleared = tutorialConfirmSkipIfShown()
-        if cleared then return true, true end
-
-        if not showing then
-            clickTutorialCenter()
-            task.wait(0.6)
-            if waitForTutorialEnd(1.0) then return true, true end
-
-            local mainButton = waitForStableTutorialSkip(4)
-            if mainButton then
-                local clicked = pressTutorialButton(mainButton)
-                warn("[TUTORIAL CLICK] target=" .. mainButton:GetFullName()
-                    .. " | visible=" .. tostring(tutorialVisible(mainButton))
-                    .. " | attempt=" .. tostring(attempts)
-                    .. " | inputSent=" .. tostring(clicked))
-                local option1, option2, prompt = waitForTutorialPrompt(3)
-                warn("[TUTORIAL PROMPT] found=" .. tostring(prompt ~= nil)
-                    .. " | Option1=" .. tostring(option1 ~= nil)
-                    .. " | Option2=" .. tostring(option2 ~= nil))
-                if prompt and tutorialVisible(prompt) then
-                    showing, cleared = tutorialConfirmSkipIfShown()
-                    if cleared then return true, true end
+        local btn, state = choose()
+        if btn then
+            detected = true
+            gone, lastWait = nil, nil
+            if previous ~= btn then previous, attempt = btn, 0 end
+            task.wait(0.10)
+            if current(btn) then
+                local method = methods[attempt % #methods + 1]
+                attempt = attempt + 1
+                finalSent = state == "SKIP"
+                local ok, result = pcall(method[2], btn)
+                log(state.." #"..attempt.." "..method[1].." | "..(ok and "" or "error ")..tostring(result))
+                for i=1,8 do
+                    task.wait(0.10)
+                    if not current(btn) then break end
                 end
-            else
-                local gui = tutorialGameGui()
-                warn("[TUTORIAL CLICK] tombol skip belum ditemukan/visible | Game="
-                    .. tostring(gui ~= nil) .. " | attempt=" .. tostring(attempts))
+                if not __xynIsCurrentRun() then break end
+                local after, nextState = choose()
+                if after == btn then
+                    log("Belum berubah, coba metode berikutnya")
+                elseif not finalSent and after and nextState == "SKIP" then
+                    log("Popup terdeteksi, target berikutnya Option1")
+                elseif finalSent and not after then
+                    log("SKIP tidak terlihat, memeriksa ulang")
+                end
+            end
+        elseif state ~= waiting or tutorialMode() then
+            detected, gone = true, nil
+            if lastWait ~= state then log(state) lastWait = state end
+        else
+            local now = os.clock()
+            if not detected then
+                local gameGui = child(child(gui, "Interface"), "Game")
+                detected = shown(child(gameGui, "Tutorial")) or shown(child(gameGui, "TutorialPrompt"))
+                if not detected and now >= deadline then return false, true end
+            end
+            if detected then
+                gone = gone or now
+                if now - gone >= 1.5 and (finalSent or now >= deadline) then
+                    log("Tutorial sudah tidak aktif. Lanjut ke skrip utama.")
+                    return true, true
+                end
             end
         end
-
-        if waitForTutorialEnd(1.0) then return true, true end
-        if attempts % 3 == 0 then
-            warn("[STARTUP FIX] Tutorial belum selesai; ulang klik SKIP, percobaan " .. attempts)
-        end
-        task.wait(0.8)
+        task.wait(0.12)
     end
-
-    return true, false
+    return detected, false
+end
 end
 
 -- Worker terus mencoba di SERVER SAMA; tidak berhenti setelah jumlah percobaan tertentu.
@@ -3073,14 +3697,15 @@ task.spawn(function()
     end
 end)
 task.wait(0.1)
-getgenv().__xynListDetectorVersion = (getgenv().__xynListDetectorVersion or 0) + 1
-local detectorVersion = getgenv().__xynListDetectorVersion
+getgenv().__xynDetectorVersion = (getgenv().__xynDetectorVersion or 0) + 1
+local detectorVersion = getgenv().__xynDetectorVersion
 local function detectorIsCurrent()
     return __xynIsCurrentRun()
-        and getgenv().__xynListDetectorVersion == detectorVersion
+        and getgenv().__xynDetectorVersion == detectorVersion
 end
--- Tujuan: saat 3+ akun list bertemu, jangan bergantung pada Roblox Block.
--- JobId server saat ini disimpan sebagai BAD, lalu pindah ke JobId lain.
+-- =====================================================
+-- BAD SERVER BLACKLIST + EXPLICIT SERVER HOP
+-- Pindah server bila ping tinggi atau JobId sebelumnya ditandai buruk.
 -- =====================================================
 
 local BAD_SERVER_FILE = "xyn_bad_servers.json"
@@ -3517,7 +4142,7 @@ local function refreshGameRemotes()
     local remote = gameService and gameService:FindFirstChild("RF")
     RequestJoin = remote and remote:FindFirstChild("RequestJoin") or nil
     Serve = remote and remote:FindFirstChild("Serve") or nil
-    return RequestJoin ~= nil
+    return RequestJoin ~= nil and Serve ~= nil
 end
 refreshGameRemotes()
 task.wait(0.1)
@@ -3655,23 +4280,27 @@ local function extractTeamIdFromRemoteResult(result)
     end
     return nil
 end
--- Join and Serve are independent: a stalled Serve must not block team entry.
 local function joinTeam(teamId)
-    if not refreshGameRemotes() then return false, "RequestJoin belum tersedia" end
+    if not refreshGameRemotes() then
+        return false, nil
+    end
     lastRequestedTeamId = teamId
     lastRequestAt = os.clock()
     local beforeTeam = player.Team
-    local ok, result = pcall(function()
-        return RequestJoin:InvokeServer(teamId, 5)
+    local requestResult = nil
+    local ok = pcall(function()
+        requestResult = RequestJoin:InvokeServer(teamId, 5)
+        Serve:InvokeServer(Vector3.zero, 0)
     end)
     local afterTeam = player.Team
     if ok and afterTeam and afterTeam ~= beforeTeam then
         rememberTeamObject(teamId, afterTeam)
     end
-    if ok and extractTeamIdFromRemoteResult(result) == teamId and afterTeam then
+    local resultTeamId = extractTeamIdFromRemoteResult(requestResult)
+    if ok and resultTeamId == teamId and afterTeam then
         rememberTeamObject(teamId, afterTeam)
     end
-    return ok, result
+    return ok, requestResult
 end
 local function normalizeTeamValue(value)
     if value == nil then return nil end
@@ -3767,101 +4396,354 @@ end
 local function teamLooksConfirmed(teamId)
     return teamLooksConfirmedFor(player, teamId)
 end
--- ANY TEAM: no roster sorting, team locks or partner separation.
-local roundResetActive = false
-local teamGeneration = 0
-local teamJoinFinished = false
-local teamWorkerRunning = false
-local nextTeamId = 1
-local function anyTeamConfirmed()
-    return teamLooksConfirmed(1) or teamLooksConfirmed(2)
-        or (player.Team ~= nil and player.Neutral == false)
-end
-local function teamWorkerAllowed()
-    return detectorIsCurrent() and getgenv().main and not roundResetActive
-        and tutorialGateCleared and not tutorialStillActive()
-end
-local function launchTeamCycle()
-    if teamWorkerRunning or not teamWorkerAllowed() then return end
-    teamWorkerRunning = true
-    task.spawn(function()
-        local ok, err = pcall(function()
-            while teamWorkerAllowed() do
-                if anyTeamConfirmed() then
-                    if not teamJoinFinished then
-                        teamJoinFinished = true
-                        warn('[LEVEL TEAM] Masuk tim berhasil | Team=' .. tostring(player.Team))
-                        -- Preserve existing Serve action without blocking join confirmation.
-                        task.spawn(function()
-                            refreshGameRemotes()
-                            if Serve and Serve.Parent and teamWorkerAllowed() then
-                                pcall(function() Serve:InvokeServer(Vector3.zero, 0) end)
-                            end
-                        end)
-                    end
-                    break
-                end
-                teamJoinFinished = false
-                local generation = teamGeneration
-                local target = nextTeamId
-                nextTeamId = target == 1 and 2 or 1
-                warn('[LEVEL TEAM] Request Team ' .. tostring(target) .. ' | mulai')
-                local done, sent, result = false, false, nil
-                local request = task.spawn(function()
-                    sent, result = joinTeam(target)
-                    done = true
-                end)
-                local deadline = os.clock() + 5
-                while not done and not anyTeamConfirmed() and teamWorkerAllowed()
-                    and generation == teamGeneration and os.clock() < deadline do
-                    task.wait(0.15)
-                end
-                if not done then
-                    pcall(task.cancel, request)
-                    warn('[LEVEL TEAM] Request belum selesai | Team=' .. tostring(target))
-                else
-                    warn('[LEVEL TEAM] Request selesai | Team=' .. tostring(target)
-                        .. ' | ok=' .. tostring(sent) .. ' | result=' .. tostring(result))
-                end
-                if generation == teamGeneration and teamWorkerAllowed() then
-                    local confirmDeadline = os.clock() + 2
-                    while not anyTeamConfirmed() and teamWorkerAllowed()
-                        and generation == teamGeneration and os.clock() < confirmDeadline do
-                        task.wait(0.15)
-                    end
-                end
-            end
-        end)
-        teamWorkerRunning = false
-        if not ok then warn('[LEVEL TEAM] Worker error: ' .. tostring(err)) end
+local function getPresentPlayerObjects()
+    local present = Players:GetPlayers()
+    table.sort(present, function(a, b)
+        return a.UserId < b.UserId
     end)
+    return present
 end
-local function initializeJoins()
-    while detectorIsCurrent() and getgenv().main do
-        launchTeamCycle()
-        if teamJoinFinished and anyTeamConfirmed() and not roundResetActive then return true end
-        task.wait(0.25)
+local function getPresentSignatureFrom(snapshot)
+    local ids = {}
+    for _, p in ipairs(snapshot) do
+        table.insert(ids, tostring(p.UserId))
+    end
+    return table.concat(ids, "|")
+end
+local function getPresentSignature()
+    return getPresentSignatureFrom(getPresentPlayerObjects())
+end
+local function getTargetTeamFromSnapshot(targetPlayer, snapshot)
+    if not targetPlayer then
+        return nil, nil
+    end
+    for index, p in ipairs(snapshot) do
+        if p == targetPlayer or p.UserId == targetPlayer.UserId then
+            return (index % 2 == 1) and 1 or 2, index
+        end
+    end
+    return nil, nil
+end
+local TEAM_ROSTER_STABLE_TIME = 1.50
+local TEAM_CONFIRM_STABLE_TIME = 0.80
+local TEAM_RETRY_DELAY = 0.85
+local TEAM_SANITY_INTERVAL = 2.00
+local teamGeneration = 0
+local teamCycleRunningGeneration = nil
+local correctionRunningGeneration = nil
+local teamJoinFinished = false
+local lockedTeamId = nil
+local lockedRosterSignature = nil
+local roundResetActive = false
+local function generationIsCurrent(generation)
+    return getgenv().main
+        and detectorIsCurrent()
+        and generation == teamGeneration
+end
+local function waitForStableRoster(generation)
+    local lastSignature = nil
+    local stableSince = 0
+    while generationIsCurrent(generation) do
+        local snapshot = getPresentPlayerObjects()
+        local signature = getPresentSignatureFrom(snapshot)
+        if signature ~= lastSignature then
+            lastSignature = signature
+            stableSince = os.clock()
+        elseif os.clock() - stableSince >= TEAM_ROSTER_STABLE_TIME then
+            return snapshot, signature
+        end
+        task.wait(0.15)
+    end
+    return nil, nil
+end
+local function waitForStableLocalConfirmation(generation, targetTeamId)
+    local stableSince = nil
+    while generationIsCurrent(generation) do
+        if teamLooksConfirmed(targetTeamId) then
+            stableSince = stableSince or os.clock()
+            if os.clock() - stableSince >= TEAM_CONFIRM_STABLE_TIME then
+                return true
+            end
+        else
+            stableSince = nil
+            return false
+        end
+        task.wait(0.10)
     end
     return false
 end
-local function beginRoundTeamReset()
-    roundResetActive = true
-    teamGeneration += 1
+local function findSameTeamPartner()
+    local myTeam = player.Team
+    for _, partner in ipairs(getPresentPlayerObjects()) do
+        if partner ~= player then
+            local partnerTeam = partner.Team
+            if myTeam and partnerTeam and myTeam == partnerTeam then
+                return partner
+            end
+            for teamId = 1, 2 do
+                if teamLooksConfirmedFor(player, teamId)
+                    and teamLooksConfirmedFor(partner, teamId)
+                then
+                    return partner
+                end
+            end
+        end
+    end
+    return nil
+end
+local function getKnownTeamIdFor(targetPlayer)
+    for teamId = 1, 2 do
+        if teamLooksConfirmedFor(targetPlayer, teamId) then
+            return teamId
+        end
+    end
+    return nil
+end
+local function pairSeparatedState(snapshot)
+    if #snapshot ~= 2 then
+        return true
+    end
+    local partner = snapshot[1] == player and snapshot[2] or snapshot[1]
+    if not partner or partner == player then
+        return true
+    end
+    if player.Team and partner.Team then
+        return player.Team ~= partner.Team
+    end
+    local myTeamId = getKnownTeamIdFor(player)
+    local partnerTeamId = getKnownTeamIdFor(partner)
+    if myTeamId and partnerTeamId then
+        return myTeamId ~= partnerTeamId
+    end
+    return nil
+end
+local function waitForPairSeparation(generation, snapshot, targetTeamId)
+    if #snapshot ~= 2 then
+        return true
+    end
+    local separatedSince = nil
+    while generationIsCurrent(generation) do
+        if not teamLooksConfirmed(targetTeamId) then
+            return false
+        end
+        local state = pairSeparatedState(snapshot)
+        if state == true then
+            separatedSince = separatedSince or os.clock()
+            if os.clock() - separatedSince >= 0.60 then
+                return true
+            end
+        else
+            separatedSince = nil
+        end
+        task.wait(0.10)
+    end
+    return false
+end
+local function runTeamCycle(generation)
+    local snapshot, signature = waitForStableRoster(generation)
+    if not snapshot or not generationIsCurrent(generation) then
+        return false
+    end
+    local targetTeamId, position = getTargetTeamFromSnapshot(player, snapshot)
+    if not targetTeamId then
+        return false
+    end
+    lockedTeamId = targetTeamId
+    lockedRosterSignature = signature
     teamJoinFinished = false
+    if position then
+        task.wait(0.12 + ((position - 1) * 0.18))
+    end
+    local lastTeamLog = -100
+    while generationIsCurrent(generation) do
+        if teamLooksConfirmed(targetTeamId) then
+            if waitForStableLocalConfirmation(generation, targetTeamId) then
+                if waitForPairSeparation(generation, snapshot, targetTeamId) then
+                    teamJoinFinished = true
+                    warn('[LEVEL TEAM] Bergabung dan terkonfirmasi: Team ' .. tostring(targetTeamId))
+                    return true
+                end
+            end
+        end
+        local sent = joinTeam(targetTeamId)
+        if os.clock() - lastTeamLog >= 12 then
+            lastTeamLog = os.clock()
+            warn('[LEVEL TEAM] Request Team ' .. tostring(targetTeamId)
+                .. ' | remote=' .. tostring(sent)
+                .. ' | confirmed=' .. tostring(teamLooksConfirmed(targetTeamId)))
+        end
+        task.wait(TEAM_RETRY_DELAY)
+    end
+    return false
+end
+local function launchTeamCycle()
+    if roundResetActive or not getgenv().main then
+        return
+    end
+    local generation = teamGeneration
+    if teamCycleRunningGeneration == generation then
+        return
+    end
+    teamCycleRunningGeneration = generation
+    task.spawn(function()
+        runTeamCycle(generation)
+        if teamCycleRunningGeneration == generation then
+            teamCycleRunningGeneration = nil
+        end
+    end)
+end
+local function invalidateTeamAssignment(startImmediately)
+    teamGeneration = teamGeneration + 1
+    teamJoinFinished = false
+    lockedTeamId = nil
+    lockedRosterSignature = nil
+    correctionRunningGeneration = nil
+    if startImmediately and not roundResetActive then
+        launchTeamCycle()
+    end
+end
+local function initializeJoins()
+    if teamGeneration == 0 then
+        invalidateTeamAssignment(true)
+    else
+        launchTeamCycle()
+    end
+    while getgenv().main and detectorIsCurrent() do
+        if teamJoinFinished and lockedTeamId then
+            return true
+        end
+        if not roundResetActive and teamCycleRunningGeneration == nil then
+            launchTeamCycle()
+        end
+        task.wait(0.15)
+    end
+    return false
+end
+local function correctLockedTeam()
+    if roundResetActive then
+        return
+    end
+    if not lockedTeamId then
+        launchTeamCycle()
+        return
+    end
+    local generation = teamGeneration
+    if correctionRunningGeneration == generation then
+        return
+    end
+    correctionRunningGeneration = generation
+    teamJoinFinished = false
+    local targetTeamId = lockedTeamId
+    task.spawn(function()
+        while generationIsCurrent(generation)
+            and not roundResetActive
+            and lockedTeamId == targetTeamId
+        do
+            if teamLooksConfirmed(targetTeamId) then
+                if waitForStableLocalConfirmation(generation, targetTeamId) then
+                    teamJoinFinished = true
+                    break
+                end
+            end
+            joinTeam(targetTeamId)
+            task.wait(TEAM_RETRY_DELAY)
+        end
+        if correctionRunningGeneration == generation then
+            correctionRunningGeneration = nil
+        end
+    end)
+end
+local function sanityCheckTeam()
+    if roundResetActive or not getgenv().main then
+        return
+    end
+    -- Team retries must not interrupt Coach/tutorial. Action workers do not wait on this confirmation.
+    if not tutorialGateCleared or tutorialStillActive() then
+        return
+    end
+    -- The primary team-cycle already owns retries; avoid a second concurrent RequestJoin worker.
+    if teamCycleRunningGeneration == teamGeneration then
+        return
+    end
+    local currentSignature = getPresentSignature()
+    if lockedRosterSignature and currentSignature ~= lockedRosterSignature then
+        invalidateTeamAssignment(true)
+        return
+    end
+    if not lockedTeamId then
+        launchTeamCycle()
+        return
+    end
+    if not teamLooksConfirmed(lockedTeamId) then
+        correctLockedTeam()
+        return
+    end
+    local sameTeamPartner = findSameTeamPartner()
+    if sameTeamPartner then
+        local snapshot = getPresentPlayerObjects()
+        local myTarget = getTargetTeamFromSnapshot(player, snapshot)
+        if myTarget and myTarget ~= lockedTeamId then
+            invalidateTeamAssignment(true)
+            return
+        end
+    end
+end
+local function beginRoundTeamReset()
+    if roundResetActive then return end
+    roundResetActive = true
+    teamGeneration = teamGeneration + 1
+    teamJoinFinished = false
+    lockedTeamId = nil
+    lockedRosterSignature = nil
+    correctionRunningGeneration = nil
 end
 local function finishRoundTeamReset()
     roundResetActive = false
-    teamGeneration += 1
-    teamJoinFinished = false
-    launchTeamCycle()
+    invalidateTeamAssignment(true)
 end
+local watchedTeamPlayers = {}
+local function watchTeamPlayer(p)
+    if watchedTeamPlayers[p] then
+        return
+    end
+    watchedTeamPlayers[p] = true
+    p:GetPropertyChangedSignal("Team"):Connect(function()
+        if not detectorIsCurrent() or not getgenv().main then return end
+        if p == player
+            and lastRequestedTeamId
+            and os.clock() - lastRequestAt <= 3
+            and p.Team
+        then
+            rememberTeamObject(lastRequestedTeamId, p.Team)
+        end
+        task.defer(sanityCheckTeam)
+    end)
+end
+for _, p in ipairs(Players:GetPlayers()) do
+    watchTeamPlayer(p)
+end
+Players.PlayerAdded:Connect(function(p)
+    if not detectorIsCurrent() then return end
+    watchTeamPlayer(p)
+    task.defer(function()
+        if not roundResetActive and tutorialGateCleared and not tutorialStillActive() then
+            invalidateTeamAssignment(true)
+        end
+    end)
+end)
+Players.PlayerRemoving:Connect(function(p)
+    if not detectorIsCurrent() then return end
+    watchedTeamPlayers[p] = nil
+    task.defer(function()
+        if not roundResetActive and tutorialGateCleared and not tutorialStillActive() then
+            invalidateTeamAssignment(true)
+        end
+    end)
+end)
 task.spawn(function()
     while getgenv().main and detectorIsCurrent() do
-        if teamWorkerAllowed() then
-            if not anyTeamConfirmed() then teamJoinFinished = false end
-            if not teamJoinFinished then launchTeamCycle() end
-        end
-        task.wait(2)
+        task.wait(TEAM_SANITY_INTERVAL)
+        sanityCheckTeam()
     end
 end)
 local function ClickAtPosition(x, y)
@@ -3884,12 +4766,12 @@ end
 local function GetMousePosition()
     return UIS:GetMouseLocation()
 end
-local function isInAnyTeam()
-    return not roundResetActive and teamJoinFinished and anyTeamConfirmed()
+local function isInTeam1()
+    return teamJoinFinished and lockedTeamId == 1
 end
 local function startAutoClickLoop()
     task.spawn(function()
-        while autoClick and isInAnyTeam() do
+        while autoClick and isInTeam1() do
             local pos = GetMousePosition()
             pcall(ClickAtPosition, pos.X, pos.Y)
             task.wait(clickCD)
@@ -4010,7 +4892,7 @@ end
 RunService.Heartbeat:Connect(function()
     if not detectorIsCurrent() then return end
     handleShiftLock()
-    if isInAnyTeam() and autoClick and (os.clock() - lastClick >= clickDelay) then
+    if isInTeam1() and autoClick and (os.clock() - lastClick >= clickDelay) then
         local pos = GetMousePosition()
         pcall(ClickAtPosition, pos.X, pos.Y)
         lastClick = os.clock()
@@ -4051,7 +4933,7 @@ task.spawn(function()
     -- Team work runs independently. initializeJoins may take a long time to confirm,
     -- but it must never hold the ball-action worker or level progress panel hostage.
     task.spawn(function()
-        warn('[LEVEL TEAM] Mulai Auto Join ANY TEAM; tanpa pembagian pemain')
+        warn('[LEVEL TEAM] Mulai meminta tim (terpisah dari leveling; tetap retry hingga masuk)')
         local ok, result = pcall(initializeJoins)
         if not ok then
             warn('[LEVEL TEAM] Worker error: ' .. tostring(result))
@@ -4062,7 +4944,7 @@ task.spawn(function()
         end
     end)
 
-    -- Server safety checks remain independent of team assignment.
+    -- Pemeriksaan ping/server berjalan terpisah dari tim.
     task.spawn(function()
         local ok, err = pcall(runStartupDetection)
         if not ok then warn('[STARTUP FIX] Detection error: ' .. tostring(err)) end
@@ -4493,7 +5375,7 @@ for attempt = 1, 3 do
             pcall(function() writefile("xyn_compile_error.txt", tostring(compileErr)) end)
         end
         warn("[LEVEL BOOT] " .. lastBootError)
-        bootReport("COMPILE ERROR - cek debug LEVEL BOOT")
+        bootReport("COMPILE ERROR - cek debug " .. FIRST_STYLE_NAME)
     else
         local ok, runErr = pcall(fn)
         if ok then
@@ -4599,9 +5481,9 @@ if stage == "ROLL" then
 -- =====================================================================
 -- AUTO PILIH STYLE AMAN + REJOIN (TANPA PANEL DEBUG)
 -- Berdasarkan V4 yang telah diuji di Delta.
--- Prioritas: Common -> aman -> fallback setara Kisuki / Style 2.
+-- Prioritas: Common -> aman -> fallback setara Sanju / Kisuki.
 -- Fallback aktif pada mode satu maupun dua style; rarity langka lain dilindungi.
--- Jika seluruh slot terlindungi: berhenti.
+-- Jika seluruh slot terlindungi: berhenti dan catat hasil lokal.
 -- Jika slot berganti dan terverifikasi: rejoin place yang sama.
 -- Jika slot sesuai sejak awal: tidak rejoin.
 -- =====================================================================
@@ -4622,7 +5504,7 @@ do
         -- Simpan lintas rejoin agar snapshot hasil spin tidak dianggap slot awal.
         local phase1Env = (typeof(getgenv) == "function" and getgenv()) or _G
         local phase1Uid = tostring(player.UserId)
-        local phase1SlotKey = "VL_TWINS_PHASE1_SELECTED_SLOT_v175_" .. phase1Uid .. __vlConfigSuffix()
+        local phase1SlotKey = "VL_TWINS_PHASE1_SELECTED_SLOT_v176_" .. phase1Uid .. __vlConfigSuffix()
         local phase1SlotFile = phase1SlotKey .. ".txt"
         local phase1JobKey = "__VL_TWINS_PHASE1_SLOT_JOB_v175_" .. phase1Uid .. __vlConfigSuffix()
         local phase1ActiveKey = "__VL_TWINS_PHASE1_SLOT_ACTIVE_v175_" .. phase1Uid .. __vlConfigSuffix()
@@ -4784,17 +5666,17 @@ do
             -- Target Style 1 selalu dilindungi, termasuk jika namanya Kisuki.
             if isTargetDisplay(id) then return "TERLINDUNGI", "target " .. FIRST_STYLE_NAME end
 
-            -- Kisuki ditentukan dari DisplayName hasil Style:Get(id), bukan ID internal.
-            -- Kisuki dan target Style 2 SETARA sebagai fallback terakhir.
+            -- Hanya Sanju dan Kisuki menjadi fallback saat memilih slot awal.
+            -- Hasil sementara di slot spin yang sudah terkunci tetap bisa ditimpa.
             -- Berlaku di mode satu maupun dua style.
             local def = getDef(id)
             local display = def and type(def.DisplayName) == "string"
                 and __vlNormalizeStyleName(def.DisplayName) or ""
-            if display == "kisuki" then
-                return "PENGECUALIAN", "fallback Kisuki (DisplayName)"
+            if display == "sanju" or display == "kisuki" then
+                return "PENGECUALIAN", "fallback " .. def.DisplayName .. " (DisplayName)"
             end
             if display ~= "" and __vlIsSecond(display) then
-                return "PENGECUALIAN", "fallback Style 2 " .. SECOND_STYLE_NAME .. " (DisplayName)"
+                return "TERLINDUNGI", "Style 2 di slot awal: " .. SECOND_STYLE_NAME
             end
 
             -- Nama-nama Common bersumber dari daftar Common, bukan tebakan angka.
@@ -5005,7 +5887,7 @@ do
                 elseif s.cls == "AMAN" and (not normalTarget or s.slot == active) then
                     normalTarget = s
                 elseif s.cls == "PENGECUALIAN" and (not fallbackTarget or s.slot == active) then
-                    -- Kisuki dan Style 2: prioritas sama, slot aktif menang jika setara.
+                    -- Sanju dan Kisuki: prioritas sama, slot aktif menang jika setara.
                     fallbackTarget = s
                 end
             end
@@ -5014,20 +5896,19 @@ do
                 -- Jangan timpa fallback langka ketika ada slot yang belum pasti.
                 for _, entry in ipairs(all) do
                     if entry.cls == "TIDAK PASTI" then
-                        warn("[STYLE] Fallback Kisuki/Style 2 ditahan: slot "
+                        warn("[STYLE] Fallback Sanju/Kisuki ditahan: slot "
                             .. tostring(entry.slot) .. " belum dapat diklasifikasi")
                         return false
                     end
                 end
                 warn("[STYLE] FALLBACK SETARA: slot " .. tostring(target.slot)
                     .. " berisi " .. tostring(target.id) .. " (" .. tostring(target.reason)
-                    .. "); dipilih mencari " .. FIRST_STYLE_NAME
-                    .. ". Jika ini Style 2, target tersebut mungkin perlu dicari ulang.")
+                    .. "); dipilih mencari " .. FIRST_STYLE_NAME .. ".")
             end
             if not target then
-                -- Hanya STOP jika semua slot terlindungi; Kisuki dan Style 2
+                -- Hanya STOP jika semua slot terlindungi; Sanju dan Kisuki
                 -- dihitung sebagai fallback, termasuk pada mode solo.
-                -- Data yang belum siap tidak boleh memicu STOP final.
+                -- Data yang belum siap tidak boleh memicu hasil akhir palsu.
                 local function protectedSnapshot()
                     local raw = getStyles()
                     local entries = scan()
@@ -5057,12 +5938,17 @@ do
                         local env = (typeof(getgenv) == "function" and getgenv()) or _G
                         local uid = tostring(player.UserId)
                         env["__VL_FIRST_THE_TWINS_NO_SLOT_" .. uid .. __vlConfigSuffix()] = true
-                        print("[STYLE] STOP " .. FIRST_STYLE_NAME .. ": semua slot terlindungi.")
+                        print("[STYLE] STOP " .. FIRST_STYLE_NAME .. ": semua slot terlindungi;"
+                            .. " catat hasil akhir lokal.")
+                        local notifier = env["__VL_FINAL_RESULT_" .. uid .. __vlConfigSuffix()]
+                        if type(notifier) == "function" then
+                            pcall(notifier, false, "NO_SLOT_FIRST_THE_TWINS")
+                        end
                         return false
                     end
                 end
                 warn("[STYLE] Belum ada slot aman, tetapi data slot/rarity"
-                    .. " belum pasti. AutoSpin ditahan; tanpa Kick palsu.")
+                    .. " belum pasti. AutoSpin ditahan; tanpa Kick/hasil akhir palsu.")
                 return false
             end
 
@@ -5112,7 +5998,7 @@ do
         end
 
         -- Jika slot baru dipilih, rejoin sedang dicoba lalu skrip ini berhenti;
-        -- Jika semua slot terlindungi, STOP. Jika slot benar, lanjut.
+        -- jika semua slot terlindungi, catat hasil akhir. Jika slot benar, lanjut.
         __mamoriTrace("SEBELUM selectSafeStyle()")
         if not selectSafeStyle() then
             __mamoriTrace("selectSafeStyle() FALSE -> keluar sebelum AutoSpin")
@@ -5492,7 +6378,7 @@ local Player = Players.LocalPlayer
 local Knit = require(RS.Packages.Knit)
 
 local TARGET = FIRST_STYLE_NAME
-local FLAG = "auto_style_pure_TheTwins_v166" .. __vlConfigSuffix() .. ".flag"
+local FLAG = "auto_style_pure_TheTwins_v166" .. __vlConfigSuffix() .. "_" .. tostring(Player.UserId) .. ".flag"
 
 local StyleMod, StyleService, StyleCtrl
 local TeamSel
@@ -5594,7 +6480,7 @@ end
 
 local function saveFlag()
     pcall(function()
-        writefile(FLAG, "1")
+        writefile(FLAG, tostring(Player.UserId))
     end)
 end
 
@@ -5687,7 +6573,7 @@ local function hasFirstTargetStyle()
 end
 
 -- v1.0.54: jika slot terakhir berubah menjadi Secret/Ultra/Evo,
--- Pertahankan aturan NO SLOT, bukan rollback batas 30.
+-- pertahankan aturan NO SLOT, bukan rollback batas 30.
 local function stopFirstTargetIfNoSafeSlot()
     local uid = tostring(Player.UserId)
     -- Pemilihan slot aman sudah dikunci pada awal fase Yogan.
@@ -5704,7 +6590,11 @@ local function stopFirstTargetIfNoSafeSlot()
     local ok2, second = pcall(checker)
     if not ok2 or first ~= second or hasFirstTargetStyle() then return false end
     cacheEnv["__VL_FIRST_THE_TWINS_NO_SLOT_" .. uid .. __vlConfigSuffix()] = true
-    print("[AutoSpin] Semua slot " .. FIRST_STYLE_NAME .. " terlindungi -> STOP")
+    local notifier = cacheEnv["__VL_FINAL_RESULT_" .. uid .. __vlConfigSuffix()]
+    if type(notifier) == "function" then
+        pcall(notifier, false, "NO_SLOT_FIRST_THE_TWINS")
+    end
+    print("[AutoSpin] Semua slot " .. FIRST_STYLE_NAME .. " terlindungi -> STOP dan hasil lokal")
     running = false
     clearFlag()
     return true
@@ -5714,7 +6604,7 @@ local function stopSuccess()
     rememberFirstTarget()
     -- Hanya setelah Yogan berhasil: lock fase 1 tidak boleh terbawa
     -- ke siklus baru. Mekanisme pemilihan slot Sanju tetap tidak diubah.
-    local phaseKey = "VL_TWINS_PHASE1_SELECTED_SLOT_v175_" .. tostring(Player.UserId) .. __vlConfigSuffix()
+    local phaseKey = "VL_TWINS_PHASE1_SELECTED_SLOT_v176_" .. tostring(Player.UserId) .. __vlConfigSuffix()
     cacheEnv[phaseKey] = nil
     cacheEnv["__VL_TWINS_PHASE1_SLOT_JOB_v175_" .. tostring(Player.UserId) .. __vlConfigSuffix()] = nil
     cacheEnv["__VL_TWINS_PHASE1_SLOT_ACTIVE_v175_" .. tostring(Player.UserId) .. __vlConfigSuffix()] = nil
@@ -5733,7 +6623,7 @@ local function stopSuccess()
     print("[AutoSpin] " .. FIRST_STYLE_NAME .. " SUDAH DIDAPATKAN")
     print("[AutoSpin] STOP TOTAL - TANPA ROLLBACK")
 
-    notify(FIRST_STYLE_NAME .. " didapat! AutoSpin berhenti.")
+    -- Hasil Style ditampilkan setelah semua fase berakhir.
 end
 
 -- CEK SEBELUM MENJALANKAN SCRIPT
@@ -5781,7 +6671,7 @@ end)
 task.wait(1)
 
 -- STYLE PITY FASE 1 (ID ditemukan dari nama Yogan pada data game)
--- Tidak ada spin Yogan sebelum PreferredSecret benar dan pilihan tersimpan.
+-- Target di luar AvoidPity tetap memerlukan konfirmasi PreferredSecret.
 -- Setelah memilih Pity baru, lakukan rejoin, lalu cek ulang pada sesi berikutnya.
 local FIRST_PITY_ID = nil
 local function getFirstPityList()
@@ -5904,6 +6794,10 @@ local function selectFirstPity()
     return false
 end
 local function waitForFirstPity()
+    if __vlSkipPity(FIRST_STYLE_NAME) then
+        print("[AvoidPity] Fase 1 tanpa Pity: " .. FIRST_STYLE_NAME)
+        return true
+    end
     local selectedHere = false
     local lastRejoin = -100
     while running and Player.Parent do
@@ -6093,7 +6987,7 @@ pcall(function()
     if isfile and isfile(FLAG) then
         local c = readfile(FLAG):match("^%s*(.-)%s*$")
 
-        if c == "1" or c == "" then
+        if c == tostring(Player.UserId) or c == "1" or c == "" then
             print("[AutoSpin] Flag ditemukan")
         else
             clearFlag()
@@ -6136,7 +7030,7 @@ task.spawn(function()
         observeFirstTargetLucky(lucky)
 
         -- Validasi ID slot, BUKAN rarity style hasil spin.
-        local firstSlotUid = tostring(Player.UserId)
+        local firstSlotUid = tostring(Player.UserId) .. __vlConfigSuffix()
         if cacheEnv["__VL_TWINS_PHASE1_SLOT_JOB_v175_" .. firstSlotUid] == game.JobId then
             local expectedSlot = cacheEnv["__VL_TWINS_PHASE1_SLOT_ACTIVE_v175_" .. firstSlotUid]
             local currentSlot
