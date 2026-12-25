@@ -2342,7 +2342,7 @@ do
                     end
                     -- Sanju dan Kisuki setara; identifikasi dari DisplayName, bukan ID internal.
                     -- Pengecualian sesudah perlindungan target, sebelum rarity Secret.
-                    if dn == "sanju" or dn == "kisuki" then
+                    if dn == "sanju" or dn == "kisuki" or dn == "ibara" then
                         return 6, "fallback terakhir (DisplayName " .. def.DisplayName .. ")"
                     end
                     if commonNames[base] or commonNames[dn] then return 1, "Common" end
@@ -10430,7 +10430,7 @@ do
             local def = getDef(id)
             local display = def and type(def.DisplayName) == "string"
                 and __vlNormalizeStyleName(def.DisplayName) or ""
-            if display == "sanju" or display == "kisuki" then
+            if display == "sanju" or display == "kisuki" or display == "ibara" then
                 return "PENGECUALIAN", "fallback " .. def.DisplayName .. " (DisplayName)"
             end
             if display ~= "" and __vlIsSecond(display) then
