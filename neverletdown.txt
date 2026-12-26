@@ -21,14 +21,15 @@ end
 -- Contoh: "The Twins", "Yogan", "Sanju", "Timeskip Okazu".
 -- ID Pity dicari oleh GUI ID Scanner otomatis saat menu Styles terbuka.
 -- ================================================================
-local FIRST_STYLE_NAME  = "Akari" -- STYLE 1: target pertama
-local SECOND_STYLE_NAME = "Jinko" -- STYLE 2: target jika mode dua style aktif
+local FIRST_STYLE_NAME  = "Encho" -- STYLE 1: target pertama
+local SECOND_STYLE_NAME = "Hidari" -- STYLE 2: target jika mode dua style aktif
 
 -- Style tanpa Secret Pity untuk kedua fase dan semua akun.
 -- Tambahkan nama Style di dalam daftar ini.
 local AVOID_PITY = {
     "Akari",
     "Hakka",
+    "Encho",
 }
 
 -- true  = dua style; MAKSIMAL 30 Lucky total: 15 untuk Style 1, 15 untuk Style 2.
