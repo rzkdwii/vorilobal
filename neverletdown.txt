@@ -22,7 +22,7 @@ end
 -- ID Pity dicari oleh GUI ID Scanner otomatis saat menu Styles terbuka.
 -- ================================================================
 local FIRST_STYLE_NAME  = "Ikasama" -- STYLE 1: target pertama
-local SECOND_STYLE_NAME = "Kijo" -- STYLE 2: target jika mode dua style aktif
+local SECOND_STYLE_NAME = "Akari" -- STYLE 2: target jika mode dua style aktif
 
 -- Style tanpa Secret Pity untuk kedua fase dan semua akun.
 -- Tambahkan nama Style di dalam daftar ini.
