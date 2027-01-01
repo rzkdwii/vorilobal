@@ -2364,7 +2364,7 @@ do
                     end
                     -- Sanju dan Kisuki setara; identifikasi dari DisplayName, bukan ID internal.
                     -- Pengecualian sesudah perlindungan target, sebelum rarity Secret.
-                    if dn == "sanju" or dn == "kisuki" or dn == "shiro" or dn == "riku" or dn == "ibara" or dn == "mikage" or dn == "kijo" or dn == "yogan" then
+                    if dn == "sanju" or dn == "kisuki" or dn == "shiro" or dn == "riku" or dn == "ibara" or dn == "mikage" or dn == "kijo" or dn == "yogan" or dn == "timeskip okazu" then
                         return 6, "fallback terakhir (DisplayName " .. def.DisplayName .. ")"
                     end
                     if commonNames[base] or commonNames[dn] then return 1, "Common" end
@@ -10452,7 +10452,7 @@ do
             local def = getDef(id)
             local display = def and type(def.DisplayName) == "string"
                 and __vlNormalizeStyleName(def.DisplayName) or ""
-            if display == "sanju" or display == "kisuki" or display == "mikage" or display == "riku" or display == "shiro" or display == "ibara" or display == "kijo" or display == "yogan" then
+            if display == "sanju" or display == "kisuki" or display == "mikage" or display == "riku" or display == "shiro" or display == "ibara" or display == "kijo" or display == "timeskip okazu" or display == "yogan" then
                 return "PENGECUALIAN", "fallback " .. def.DisplayName .. " (DisplayName)"
             end
             if display ~= "" and __vlIsSecond(display) then
