@@ -35,10 +35,9 @@ local AVOID_PITY = {
 	"Ronin",
 }
 
--- true  = dua style; MAKSIMAL 30 Lucky total: 15 untuk Style 1, 15 untuk Style 2.
---         Jika saldo awal <30, jatah fase pertama dibagi sekitar separuh;
---         fase kedua menggunakan sisa saldo dengan batas maksimal 15.
--- false = satu style; MAKSIMAL 30 Lucky untuk Style 1, fase kedua tidak aktif.
+-- Dua style: fase 1 maksimal separuh saldo awal (dibulatkan ke atas),
+-- dibatasi separuh MAX_LUCKY_TOTAL. Fase 2 memakai sisa sampai batasnya.
+-- Solo: maksimal MAX_LUCKY_TOTAL.
 local SPIN_TWO_STYLES = true
 
 -- true  = Cari minimal 1 Ability Secret setelah fase Style selesai/STOP.
@@ -190,14 +189,19 @@ local function makePersistentLuckyBudget(userId, phase, maximum)
     -- Format penyimpanan lama (v1) masih dapat dibaca.
     local state = {spent = 0, last = nil, rollbackPending = false, limit = nil}
 
+    local protect = SPIN_TWO_STYLES and phase:match("^THE_TWINS_FIRST") ~= nil
+    local reserve = nil
     local function encode()
-        return "v2|" .. tostring(state.spent) .. "|"
+        local prefix = reserve and ("v3|" .. tostring(reserve) .. "|") or "v2|"
+        return prefix .. tostring(state.spent) .. "|"
             .. tostring(state.last or -1) .. "|"
             .. (state.rollbackPending and "1" or "0") .. "|"
             .. tostring(state.limit or -1)
     end
     local function decode(value)
         if type(value) ~= "string" then return false end
+        local savedReserve, body = value:match("^v3|(%d+)|(.+)$")
+        if savedReserve then value = "v2|" .. body end
         local used, last, pending, limit = value:match(
             "^v2|(%d+)|([%-]?%d+)|([01])|([%-]?%d+)$")
         local legacy = false
@@ -211,6 +215,7 @@ local function makePersistentLuckyBudget(userId, phase, maximum)
             or (not legacy and (not limit or limit < -1 or limit > MAX_LUCKY_TOTAL)) then
             return false
         end
+        if protect then reserve = tonumber(savedReserve) end
         state.spent = used
         state.last = last
         if last == -1 then state.last = nil end
@@ -273,6 +278,7 @@ local function makePersistentLuckyBudget(userId, phase, maximum)
                 state.spent = 0
                 state.limit = nil
                 state.rollbackPending = false
+                reserve = nil
                 event = "RESET_AFTER_ROLLBACK"
             elseif balance < state.last then
                 state.spent = state.spent + (state.last - balance)
@@ -284,19 +290,26 @@ local function makePersistentLuckyBudget(userId, phase, maximum)
             state.last = balance
             save()
         end
+        if protect and balance > 0 and reserve == nil then
+            -- Migrasi v1/v2: hitung saldo awal dari sisa dan pemakaian tercatat.
+            local initial = balance + state.spent
+            local allowed = math.min(maximum, math.ceil(initial / 2), state.limit or maximum)
+            reserve = initial - allowed
+            state.limit = allowed
+            print("[LUCKY GUARD] awal=" .. initial .. " batas=" .. allowed
+                .. " cadangan=" .. reserve .. " terpakai=" .. state.spent)
+            save()
+            event = event or "LIMIT_INIT"
+        end
         if state.limit == nil and balance > 0 then
             -- Jangan mengunci jatah saat saldo sementara terbaca 0
             -- sebelum StyleController selesai sinkron.
             -- Jangan menghitung ulang pembagian jika rejoin di tengah fase.
             if state.spent > 0 then
                 state.limit = maximum -- pemulihan budget lawas yang sedang berjalan
-            elseif SPIN_TWO_STYLES and phase:match("^THE_TWINS_FIRST")
-                and balance < MAX_LUCKY_TOTAL then
-                -- Dua style: saldo kecil dibagi; tidak pernah melebihi 15 untuk fase pertama.
-                state.limit = math.min(math.ceil(balance / 2), maximum)
             elseif SPIN_TWO_STYLES and phase:match("^SANJU")
                 and balance < MAX_LUCKY_TOTAL then
-                -- Dua style: sisa saldo di fase kedua, maksimal 15.
+                -- Dua style: sisa saldo di fase kedua, sesuai batas konfigurasi.
                 state.limit = math.min(balance, maximum)
             else
                 state.limit = maximum
@@ -311,6 +324,7 @@ local function makePersistentLuckyBudget(userId, phase, maximum)
         save()
     end
     local function resetAfterSuccess()
+        reserve = nil
         state.spent = 0
         state.last = nil
         state.limit = nil
@@ -321,7 +335,11 @@ local function makePersistentLuckyBudget(userId, phase, maximum)
         observe = observe,
         spent = function() return state.spent end,
         limit = function() return state.limit or maximum end,
-        capped = function() return state.spent >= (state.limit or maximum) end,
+        capped = function()
+            return state.spent >= (state.limit or maximum)
+                or (reserve ~= nil and state.last ~= nil and state.last <= reserve)
+        end,
+        reserve = function() return reserve end,
         markRollback = markRollback,
         resetAfterSuccess = resetAfterSuccess,
         isRollbackPending = function() return state.rollbackPending end,
@@ -11147,7 +11165,6 @@ local TeamSel
 local running = true
 local targetFound = false
 
--- Batas fase pertama: maksimal 15 Lucky (dua style) atau 30 Lucky (satu style).
 -- Budget tetap dihitung lintas rejoin dan direset setelah rollback terkonfirmasi.
 local MAX_MAMORI_LUCKY_SPENT = MAX_LUCKY_STYLE_1
 local mamoriBudget = makePersistentLuckyBudget(
@@ -11165,12 +11182,10 @@ local function mamoriWatch(message)
     -- Jangan kirim langsung lagi ke sink yang sama (menjadi duplikat).
 end
 local function firstLuckyLimitLabel()
-    -- Mode 1 style: maksimal 30.
-    -- Mode 2 style: maksimal 15 untuk fase pertama (15 untuk fase kedua).
+    -- Mode 2 style: sesuai batas fase pertama (15 untuk fase kedua).
     return tostring(mamoriBudget.limit())
 end
 local function firstLuckyCapReached()
-    -- Mode solo maksimal 30; mode dua style maksimal 15 untuk fase pertama.
     return mamoriBudget.capped()
 end
 print("[AutoSpin] Budget Lucky " .. FIRST_STYLE_NAME .. ": " .. tostring(mamoriBudget.spent())
@@ -11877,6 +11892,20 @@ task.spawn(function()
         if ownedFromCache() then
             stopSuccess()
             break
+        end
+        if SPIN_TWO_STYLES and lucky > 0 then
+            local okBalance, live = pcall(function() return __vlReadCell(StyleCtrl.LuckySpins) end)
+            if not okBalance or type(live) ~= "number" then
+                task.wait(0.5)
+                continue
+            end
+            observeFirstTargetLucky(live)
+            local floorLucky = mamoriBudget.reserve()
+            if live ~= lucky or floorLucky == nil or live <= floorLucky or firstLuckyCapReached() then
+                mamoriWatch("Lucky ditahan: saldo=" .. tostring(live) .. " cadangan=" .. tostring(floorLucky))
+                task.wait(0.25)
+                continue
+            end
         end
         mamoriWatch("ROLL REQUEST normal=" .. tostring(spins) .. " lucky=" .. tostring(lucky)
             .. " jenis=" .. (lucky > 0 and "LUCKY" or "NORMAL"))
